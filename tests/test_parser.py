@@ -804,3 +804,55 @@ def test_vcpu_entro_tutti_i_nodi_nessun_rilievo():
     e = an.Esito()
     an.controlla_generali(vm, _inv_nodi(grande=32, piccolo=16), e)
     assert not [x for x in e.rilievi if "CPU logiche" in x.messaggio or "nodo più piccolo" in x.messaggio]
+
+
+# --- dischi in guasto (revisione del 26/12/2026) -------------------------------
+
+SMART_ROTTO = """=== START OF READ SMART DATA SECTION ===
+SMART overall-health self-assessment test result: FAILED!
+Drive failure expected in less than 24 hours. SAVE ALL DATA.
+Failed Attributes:
+ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE
+  5 Reallocated_Sector_Ct   0x0033   001   001   010    Pre-fail  Always   FAILING_NOW 2744
+"""
+
+
+def _smart_del_collector(tmp_path, monkeypatch, codice, testo):
+    """La funzione `smart()` che gira sul nodo, con uno smartctl finto nel PATH."""
+    finto = tmp_path / "smartctl"
+    (tmp_path / "testo").write_text(testo)
+    finto.write_text(f'#!/bin/sh\n/bin/cat "{tmp_path}/testo"\nexit {codice}\n')
+    finto.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    prima = an.COLLECTOR_NODO.split('N = run("hostname")')[0]
+    for segno, valore in (("__SOLO_ACCESE__", "False"), ("__PERFORMANCE__", "False"), ("__MAX_VM__", "0")):
+        prima = prima.replace(segno, valore)
+    spazio = {}
+    exec(prima, spazio)  # noqa: S102 — è il nostro collector
+    return spazio["smart"]("/dev/sda"), spazio["out"]["errori"]
+
+
+def test_il_disco_che_smart_da_in_guasto_arriva_al_rapporto(tmp_path, monkeypatch):
+    """smartctl esce con 8 (guasto) e 24 (guasto + attributi sotto soglia): il testo si tiene."""
+    for codice in (8, 24, 64, 4):
+        testo, errori = _smart_del_collector(tmp_path, monkeypatch, codice, SMART_ROTTO)
+        assert testo == SMART_ROTTO and errori == [], codice
+    nodo = {"nodo": {"disks": [{"devpath": "/dev/sda", "model": "X", "health": "FAILED!"}], "smart": {"/dev/sda": testo}}}
+    e = an.Esito()
+    an.controlla_hardware("n1", nodo, e)
+    assert e.conta(an.BLOCCANTE) == 2, "la salute e i settori riallocati"
+
+
+def test_il_disco_che_non_si_legge_si_dichiara(tmp_path, monkeypatch):
+    testo, errori = _smart_del_collector(tmp_path, monkeypatch, 2, "Smartctl open device: /dev/sda failed\n")
+    assert testo == "" and len(errori) == 1 and "/dev/sda" in errori[0] and "open device" in errori[0]
+
+
+def test_senza_il_testo_di_smartctl_vale_la_salute_dell_api():
+    def bloccanti(salute):
+        nodo = {"nodo": {"disks": [{"devpath": "/dev/sda", "model": "X", "health": salute}], "smart": {"/dev/sda": ""}}}
+        e = an.Esito()
+        an.controlla_hardware("n1", nodo, e)
+        return e.conta(an.BLOCCANTE)
+    assert bloccanti("FAILED!") == 1
+    assert [bloccanti(s) for s in ("PASSED", "OK", "UNKNOWN", "", None)] == [0] * 5

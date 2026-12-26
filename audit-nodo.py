@@ -186,6 +186,21 @@ def run(cmd, timeout=25):
     except Exception as e:
         out["errori"].append("%s: %s" % (cmd[:60], e)); return ""
 
+def smart(dev):
+    # Il codice di smartctl e' una maschera di bit: 0 e 1 dicono che il disco
+    # non si e' letto; da 3 in su che si e' letto e NON sta bene. Scartarne
+    # l'output, come fa run(), toglie dal rapporto proprio i dischi in guasto.
+    try:
+        r = subprocess.run(["smartctl", "-H", "-A", dev], capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        out["errori"].append("smartctl %s: %s" % (dev, e)); return ""
+    if r.returncode & 3 or not r.stdout.strip():
+        righe = [x.strip() for x in r.stdout.splitlines() if x.strip()]
+        out["errori"].append("smartctl %s non legge il disco (codice %d): %s"
+                             % (dev, r.returncode, righe[-1][:120] if righe else "nessun output"))
+        return ""
+    return r.stdout
+
 def api(path, extra="", timeout=25):
     txt = run("pvesh get %s %s --output-format json 2>/dev/null" % (path, extra), timeout)
     if not txt.strip():
@@ -254,7 +269,7 @@ nodo["smart"] = {}
 for d in (nodo["disks"] or []):
     dev = d.get("devpath", "")
     if dev and not os.path.basename(dev).startswith("zd"):
-        nodo["smart"][dev] = run("smartctl -H -A %s 2>/dev/null" % dev, 30)
+        nodo["smart"][dev] = smart(dev)
 
 nodo["ping_ring"] = {}
 miei = set(re.findall(r"inet (\S+)/", nodo["ip_addr"]))
@@ -1122,10 +1137,9 @@ def controlla_hardware(nome: str, blocco: dict, esito: Esito):
         s = parse_smart(testo, dev)
         info = per_dev.get(dev, {})
         A = f"Nodo {nome} — disco {os.path.basename(dev)} ({info.get('model', '?')})"
-        if not s:
-            continue
-        if s.get("salute") == "FAILED" or info.get("health") not in (None, "PASSED", "OK", "UNKNOWN"):
-            esito.add(BLOCCANTE, A, f"Salute SMART {s.get('salute')} / API {info.get('health')}: rischio di guasto imminente.", F)
+        # Senza il testo di smartctl resta quello che dice l'API di Proxmox: il disco non si salta.
+        if str(s.get("salute", "")).startswith("FAILED") or info.get("health") not in (None, "", "PASSED", "OK", "UNKNOWN"):
+            esito.add(BLOCCANTE, A, f"Salute SMART {s.get('salute', 'non letta')} / API {info.get('health')}: rischio di guasto imminente.", F)
         w = info.get("wearout")
         if isinstance(w, (int, float)) and w >= 0 and 100 - w >= 80:
             esito.add(BLOCCANTE if 100 - w >= 90 else ATTENZIONE, A, f"Usura {100 - w}% (vita residua {w}%).", "API disks/list")

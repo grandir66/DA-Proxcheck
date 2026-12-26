@@ -2,6 +2,13 @@
 
 Cosa è cambiato e **perché**, per chi non usa git. Più recenti in alto.
 
+## [Non rilasciato] — 2026-12-26 — I dischi in guasto entrano nel rapporto
+
+- **smartctl esce con un codice diverso da zero anche quando ha letto il disco e il disco sta male**: l'audit ne scartava
+  l'output come di un comando fallito, e il disco spariva dal rapporto. Ora il testo si tiene; si scarta solo quando il
+  disco non si è letto (bit 0 e 1), e allora lo si dice in «Dati non raccolti».
+- Un disco senza il testo di smartctl non si salta più: resta il giudizio sulla salute che dà l'API di Proxmox.
+
 ## [Non rilasciato] — 2026-09-29 — Le regole dell'audit e del questionario verificate contro il manuale
 
 Richiesta di Riccardo: dopo le rinumerazioni, controllare che le regole con cui audit e questionario giudicano (e autorizzano l'analisi) citino la fonte giusta.
