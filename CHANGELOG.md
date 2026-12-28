@@ -2,6 +2,14 @@
 
 Cosa è cambiato e **perché**, per chi non usa git. Più recenti in alto.
 
+## [Non rilasciato] — 2026-12-29 — Quello che non si è letto non è quello che manca
+
+- **Una lettura `pvesh` fallita si vede** in «Dati non raccolti», col codice di uscita e il messaggio. Prima spariva, e l'audit
+  la leggeva come una lista vuota: un cluster che non rispondeva diventava «Nessun job di backup configurato», BLOCCANTE.
+- Se i job di backup non si sono letti il rilievo è ATTENZIONE e dice di guardare a mano. HA, sottoscrizione, repository e
+  matcher non letti non danno più rilievi, e nell'inventario c'è «non letto» invece di 0.
+- Restano zitte le letture che falliscono di norma: Ceph dove non c'è, regole HA prima di PVE 9, guest agent che non risponde.
+
 ## [Non rilasciato] — 2026-12-26 — I dischi in guasto entrano nel rapporto
 
 - **smartctl esce con un codice diverso da zero anche quando ha letto il disco e il disco sta male**: l'audit ne scartava

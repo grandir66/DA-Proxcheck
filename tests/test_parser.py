@@ -856,3 +856,76 @@ def test_senza_il_testo_di_smartctl_vale_la_salute_dell_api():
         return e.conta(an.BLOCCANTE)
     assert bloccanti("FAILED!") == 1
     assert [bloccanti(s) for s in ("PASSED", "OK", "UNKNOWN", "", None)] == [0] * 5
+
+
+# ── quello che non si è letto non è quello che manca (PXM-09) ──────────────
+
+def _api_del_collector(tmp_path, monkeypatch, sorgente, taglio, script):
+    finto = tmp_path / "pvesh"
+    finto.write_text("#!/bin/sh\n" + script + "\n")
+    finto.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    prima = sorgente.split(taglio)[0]
+    for segno, valore in (("__SOLO_ACCESE__", "False"), ("__PERFORMANCE__", "False"), ("__MAX_VM__", "0"),
+                          ("__TUTTO_CLUSTER__", "True"), ("__SRC_B64__", "AA=="), ("__VER__", "x")):
+        prima = prima.replace(segno, valore)
+    spazio = {}
+    exec(prima, spazio)  # noqa: S102 — è il nostro collector
+    return spazio["api"], spazio["out"]["errori"]
+
+
+def test_una_lettura_pvesh_fallita_si_dichiara(tmp_path, monkeypatch):
+    for sorgente in (an.COLLECTOR_NODO, an.COLLECTOR_CLUSTER):
+        def prepara(script, sorgente=sorgente):
+            return _api_del_collector(tmp_path, monkeypatch, sorgente, 'N = run("hostname")', script)
+        api, errori = prepara('echo "no quorum" >&2; exit 2')
+        assert api("/cluster/backup") is None
+        assert len(errori) == 1 and "/cluster/backup" in errori[0] and "no quorum" in errori[0]
+        api, errori = prepara("exit 1")
+        assert api("/cluster/ceph/status", facoltativo=True) is None and errori == []
+        api, errori = prepara("echo guasto")
+        assert api("/cluster/backup") is None and len(errori) == 1
+        api, errori = prepara("echo '[]'")
+        assert api("/cluster/backup") == [] and errori == []
+        api, errori = prepara("exec sleep 5")
+        assert api("/cluster/backup", timeout=1) is None and len(errori) == 1
+
+
+def _rilievi_cluster(**cl):
+    inv = {"cluster": {"status": [{"type": "cluster", "name": "CL", "quorate": 1}]
+                       + [{"type": "node", "name": f"n{i}", "online": 1} for i in range(3)], **cl}, "nodi": {}}
+    e = an.Esito()
+    an.controlla_cluster(inv, e)
+    return e, inv
+
+
+def test_i_backup_non_letti_non_sono_backup_assenti():
+    e, inv = _rilievi_cluster(backup=None, ha_resources=None, not_backed_up=None)
+    testi = [r.messaggio for r in e.rilievi]
+    assert "Nessun job di backup" not in " ".join(testi) and "Nessuna risorsa in HA" not in " ".join(testi)
+    assert "Job di backup non letti" in " ".join(testi)
+    md = "\n".join(an.sezione_cluster_md(inv))
+    assert "**Job di backup:** non letto" in md and "**Guest senza backup:** non letto" in md
+    e, inv = _rilievi_cluster(backup=[], ha_resources=[], not_backed_up=[])
+    assert "Nessun job di backup" in " ".join(r.messaggio for r in e.rilievi)
+    assert "**Job di backup:** 0" in "\n".join(an.sezione_cluster_md(inv))
+
+
+def test_sottoscrizione_e_repository_non_letti_non_sono_assenti():
+    def testi(**nodo):
+        e = an.Esito()
+        an.controlla_nodo("n1", {"nodo": nodo}, {"cluster": {}, "nodi": {}}, e)
+        return " ".join(r.messaggio for r in e.rilievi)
+    assert "Nessun repository" not in testi(subscription=None, apt_repos=None)
+    ent = {"standard-repos": [{"handle": "enterprise", "status": 1}]}
+    assert "apt riceve 401" not in testi(subscription=None, apt_repos=ent)
+    assert "apt riceve 401" in testi(subscription={"status": "notfound"}, apt_repos=ent)
+    assert "Nessun repository" in testi(subscription={"status": "notfound"}, apt_repos={"standard-repos": []})
+
+
+def test_i_matcher_non_letti_non_sono_assenti():
+    def testi(matcher):
+        e = an.Esito()
+        an.controlla_notifiche({"cluster": {"notif_endpoints": [], "notif_matchers": matcher}}, e)
+        return " ".join(r.messaggio for r in e.rilievi)
+    assert "Nessun matcher" not in testi(None) and "Nessun matcher" in testi([])
