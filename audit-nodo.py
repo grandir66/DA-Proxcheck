@@ -201,12 +201,27 @@ def smart(dev):
         return ""
     return r.stdout
 
-def api(path, extra="", timeout=25):
-    txt = run("pvesh get %s %s --output-format json 2>/dev/null" % (path, extra), timeout)
-    if not txt.strip():
+def api(path, extra="", timeout=25, facoltativo=False):
+    # Una lettura fallita non e' un'assenza: si scrive in "errori", e chi
+    # giudica non deve dire "nessun backup" di quello che non ha letto.
+    # `facoltativo`: li' il fallimento e' la norma (niente Ceph, agente muto).
+    try:
+        r = subprocess.run("pvesh get %s %s --output-format json" % (path, extra),
+                           shell=True, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        if not facoltativo:
+            out["errori"].append("pvesh %s: %s" % (path, type(e).__name__))
+        return None
+    if r.returncode != 0:
+        if not facoltativo:
+            righe = [x.strip() for x in (r.stderr or "").splitlines() if x.strip()]
+            out["errori"].append("pvesh %s non letto (codice %d): %s"
+                                 % (path, r.returncode, righe[-1][:120] if righe else "nessun messaggio"))
+        return None
+    if not r.stdout.strip():
         return None
     try:
-        return json.loads(txt)
+        return json.loads(r.stdout)
     except Exception:
         out["errori"].append("json non valido da " + path); return None
 
@@ -321,7 +336,7 @@ for i, v in enumerate(vms, 1):
     if d["status"] and d["status"].get("status") == "running" and d["status"].get("agent"):
         for k, ep in (("osinfo", "get-osinfo"), ("fsinfo", "get-fsinfo"),
                       ("interfacce", "network-get-interfaces"), ("ora", "get-time")):
-            r = api("/nodes/%s/qemu/%s/agent/%s" % (N, vmid, ep), "", 10)
+            r = api("/nodes/%s/qemu/%s/agent/%s" % (N, vmid, ep), "", 10, True)
             res = r.get("result") if isinstance(r, dict) else None
             d["agent"][k] = None if isinstance(res, dict) and "error" in res else res
         d["agent"]["ora_host"] = int(time.time())
@@ -356,12 +371,29 @@ def run(cmd, timeout=25):
     except Exception as e:
         out["errori"].append("%s: %s" % (cmd[:60], e)); return ""
 
-def api(path, extra="", timeout=25):
-    txt = run("pvesh get %s %s --output-format json 2>/dev/null" % (path, extra), timeout)
+def api(path, extra="", timeout=25, facoltativo=False):
+    # Una lettura fallita non e' un'assenza: si scrive in "errori", e chi
+    # giudica non deve dire "nessun backup" di quello che non ha letto.
+    # `facoltativo`: li' il fallimento e' la norma (niente Ceph, agente muto).
     try:
-        return json.loads(txt) if txt.strip() else None
-    except Exception:
+        r = subprocess.run("pvesh get %s %s --output-format json" % (path, extra),
+                           shell=True, capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        if not facoltativo:
+            out["errori"].append("pvesh %s: %s" % (path, type(e).__name__))
         return None
+    if r.returncode != 0:
+        if not facoltativo:
+            righe = [x.strip() for x in (r.stderr or "").splitlines() if x.strip()]
+            out["errori"].append("pvesh %s non letto (codice %d): %s"
+                                 % (path, r.returncode, righe[-1][:120] if righe else "nessun messaggio"))
+        return None
+    if not r.stdout.strip():
+        return None
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        out["errori"].append("json non valido da " + path); return None
 
 def raccogli_nodo(argv, etichetta):
     try:
@@ -381,7 +413,7 @@ cl["status"] = api("/cluster/status")
 cl["resources"] = api("/cluster/resources")
 cl["ha_status"] = api("/cluster/ha/status/current")
 cl["ha_resources"] = api("/cluster/ha/resources")
-cl["ha_rules"] = api("/cluster/ha/rules")
+cl["ha_rules"] = api("/cluster/ha/rules", facoltativo=True)   # solo da PVE 9
 cl["backup"] = api("/cluster/backup")
 cl["not_backed_up"] = api("/cluster/backup-info/not-backed-up")
 cl["replication"] = api("/cluster/replication")
@@ -398,7 +430,7 @@ cl["storage_def"] = api("/storage")
 # backup che non c'e'.
 cl["notif_endpoints"] = api("/cluster/notifications/endpoints")
 cl["notif_matchers"] = api("/cluster/notifications/matchers")
-cl["ceph"] = api("/cluster/ceph/status", "", 15)
+cl["ceph"] = api("/cluster/ceph/status", "", 15, True)
 
 d = raccogli_nodo([sys.executable, "-"], N)
 if d:
@@ -962,14 +994,17 @@ def controlla_cluster(inv: dict, esito: Esito):
     ha_res = cl.get("ha_resources") or []
     if ha_res and n_nodi < 3 and not qdev:
         esito.add(BLOCCANTE, A, f"{len(ha_res)} risorse HA su {n_nodi} nodi senza QDevice.", "manuale §7.2")
-    if not ha_res and n_nodi >= 3:
+    if cl.get("ha_resources") is not None and not ha_res and n_nodi >= 3:
         esito.add(INFO, A, "Nessuna risorsa in HA: con ≥3 nodi l'alta affidabilità è disponibile ma non usata.", "manuale §7.1")
     for r in (cl.get("ha_status") or []):
         if r.get("type") == "service" and str(r.get("state", "")).startswith("error"):
             esito.add(BLOCCANTE, A, f"Risorsa HA {r.get('sid')} in stato {r.get('state')}.", "manuale §7.4")
 
     jobs = cl.get("backup") or []
-    if not jobs:
+    if cl.get("backup") is None:
+        esito.add(ATTENZIONE, A, "Job di backup non letti: la verifica non può dire se ci sono. "
+                  "Guardare a mano e rifare la raccolta.", "manuale §12.1")
+    elif not jobs:
         esito.add(BLOCCANTE, A, "Nessun job di backup configurato nel cluster.", "manuale §12.1")
     for j in jobs:
         if not j.get("enabled", 1):
@@ -1006,12 +1041,13 @@ def controlla_nodo(nome: str, blocco: dict, inv: dict, esito: Esito):
     std = {s.get("handle"): s.get("status") for s in (nodo.get("apt_repos") or {}).get("standard-repos", [])}
     ent, nosub, test = std.get("enterprise") == 1, std.get("no-subscription") == 1, std.get("test") == 1
     attiva = sub.get("status") == "active"
-    if ent and not attiva:
+    sub_letta, repo_letti = nodo.get("subscription") is not None, nodo.get("apt_repos") is not None
+    if sub_letta and ent and not attiva:
         esito.add(BLOCCANTE, A, f"Repository enterprise attivo ma sottoscrizione '{sub.get('status', 'assente')}': "
                   "apt riceve 401, il nodo NON si aggiorna.", "manuale §1.6, §2.1")
-    if not attiva and not nosub and not ent:
+    if sub_letta and repo_letti and not attiva and not nosub and not ent:
         esito.add(BLOCCANTE, A, "Nessun repository Proxmox attivo: il nodo non riceve aggiornamenti.", "manuale §2.1")
-    if not attiva and nosub:
+    if sub_letta and not attiva and nosub:
         esito.add(ATTENZIONE, A, "Repository no-subscription in produzione: l'enterprise riceve solo aggiornamenti ampiamente testati.", "manuale §1.6")
     if test:
         esito.add(ATTENZIONE, A, "Repository pvetest attivo su un nodo di produzione: QEMU più avanti degli altri nodi, "
@@ -2298,7 +2334,7 @@ def controlla_notifiche(inv: dict, esito: Esito):
             esito.add(BLOCCANTE, A, f"Il job di backup {j.get('id')} scrive su «{deposito}», che è locale a un nodo: "
                                     f"se si perde quel nodo si perdono i backup con lui.", "manuale §12.1")
 
-    if not matcher:
+    if cl.get("notif_matchers") is not None and not matcher:
         esito.add(BLOCCANTE, A, "Nessun matcher di notifica: gli avvisi non vengono instradati da nessuna parte, "
                                 "e un backup fallito non lo sa nessuno.", "manuale §16.6")
     nomi = {str(e.get("name")) for e in (endpoint or [])}
@@ -2498,17 +2534,20 @@ def sezione_cluster_md(inv: dict) -> list:
         r.append("### Latenza fra gli anelli (ping da ogni nodo)")
         r.append("")
         r += _tab(righe, ("Da", "Verso", "Media ms", "Max ms", "Perdita"))
+    def quanti(chiave):
+        """Il numero, o «non letto»: uno zero direbbe che non ce ne sono."""
+        return "non letto" if cl.get(chiave) is None else len(cl[chiave])
     ha = cl.get("ha_resources") or []
-    r.append(f"**Risorse HA:** {len(ha)}" + (" — " + ", ".join(f"{x.get('sid')} ({x.get('state')})" for x in ha[:20]) if ha else "") + "  ")
+    r.append(f"**Risorse HA:** {quanti('ha_resources')}" + (" — " + ", ".join(f"{x.get('sid')} ({x.get('state')})" for x in ha[:20]) if ha else "") + "  ")
     jobs = cl.get("backup") or []
-    r.append(f"**Job di backup:** {len(jobs)}  ")
+    r.append(f"**Job di backup:** {quanti('backup')}  ")
     if jobs:
         r += _tab([(j.get("id"), j.get("schedule"), j.get("storage"), j.get("mode"), "tutti" if j.get("all") else (j.get("vmid") or "—"),
                     j.get("exclude") or "—", "sì" if (j.get("fleecing") or {}).get("enabled") else "no", "sì" if j.get("enabled", 1) else "NO")
                    for j in jobs], ("Job", "Orario", "Storage", "Modo", "Guest", "Esclusi", "Fleecing", "Attivo"))
     nbu = cl.get("not_backed_up") or []
-    r.append(f"**Guest senza backup:** {len(nbu)}" + (" — " + ", ".join(f"{x.get('vmid')} {x.get('name', '')}" for x in nbu) if nbu else "") + "  ")
-    r.append(f"**Job di replica:** {len(cl.get('replication') or [])} · **Zone SDN:** {len(cl.get('sdn_zones') or [])}  ")
+    r.append(f"**Guest senza backup:** {quanti('not_backed_up')}" + (" — " + ", ".join(f"{x.get('vmid')} {x.get('name', '')}" for x in nbu) if nbu else "") + "  ")
+    r.append(f"**Job di replica:** {quanti('replication')} · **Zone SDN:** {quanti('sdn_zones')}  ")
     res = cl.get("resources") or []
     qemu = [x for x in res if x.get("type") == "qemu"]
     lxc = [x for x in res if x.get("type") == "lxc"]
@@ -2531,9 +2570,10 @@ def sezione_nodo_md(nome: str, blocco: dict) -> list:
     r.append(f"**RAM:** {gb(mem.get('used'))} / {gb(mem.get('total'))} ({pct(mem.get('used'), mem.get('total')) or 0:.0f}%) · "
              f"**Swap:** {gb(sw.get('used'))} / {gb(sw.get('total'))} · **Root:** {gb(rf.get('used'))} / {gb(rf.get('total'))} · "
              f"**Load:** {', '.join(st.get('loadavg') or [])} · **KSM:** {gb((st.get('ksm') or {}).get('shared'))}  ")
-    r.append(f"**Sottoscrizione:** {sub.get('status', 'assente')} {sub.get('level', '')} — {sub.get('productname', '')} (scade {sub.get('nextduedate', '—')})  ")
+    senza = "assente" if nodo.get("subscription") is not None else "non letta"
+    r.append(f"**Sottoscrizione:** {sub.get('status', senza)} {sub.get('level', '')} — {sub.get('productname', '')} (scade {sub.get('nextduedate', '—')})  ")
     std = [s.get("handle") for s in (nodo.get("apt_repos") or {}).get("standard-repos", []) if s.get("status") == 1]
-    r.append(f"**Repository attivi:** {', '.join(std) or '—'} · **Aggiornamenti disponibili:** {len(nodo.get('apt_update') or [])}  ")
+    r.append(f"**Repository attivi:** {', '.join(std) or '—'} · **Aggiornamenti disponibili:** {len(nodo['apt_update']) if nodo.get('apt_update') is not None else 'non letti'}  ")
     td = nodo.get("timedatectl") or ""
     m1 = re.search(r"System clock synchronized:\s*(\S+)", td); m2 = re.search(r"NTP service:\s*(\S+)", td)
     fwm = re.search(r"Status:\s*(\S+)", nodo.get("pve_firewall") or "")
