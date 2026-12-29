@@ -1045,7 +1045,7 @@ def controlla_cluster(inv: dict, esito: Esito):
     raccolti = set((inv.get("nodi") or {}).keys())
     mancanti = [n["name"] for n in nodi if n.get("online") and n["name"] not in raccolti]
     if mancanti and inv.get("tutto_cluster") is False:
-        esito.add(INFO, A, f"Raccolta da un nodo solo, come richiesto: {', '.join(mancanti)} non è stato letto. "
+        esito.add(INFO, A, f"Raccolta da un nodo solo, come richiesto. Nodi non letti: {', '.join(mancanti)}. "
                            "I confronti fra i nodi non sono stati fatti.")
     elif mancanti:
         esito.add(ATTENZIONE, A, f"Nodi online ma non raccolti (ssh interno al cluster fallito): {', '.join(mancanti)}. "
