@@ -18,7 +18,7 @@ MANUALE = {
  "versione": "1.0",
  "verificato": "2026-09-01",
  "repo": "DA-Proxmox-Docs",
- "estratto_il": "2026-09-29"
+ "estratto_il": "2026-12-29"
 }
 
 FONTI = {
@@ -118,6 +118,14 @@ FONTI = {
   "testo": "Non migrare mai tutto insieme. La suddivisione in ondate serve a imparare sul parco a basso rischio.\n\n| Ondata | Contenuto | Obiettivo |\n|---|---|---|\n| **0 — Pilota** | 1 VM Windows + 1 VM Linux di test, non di produzione | Validare l'intera procedura e **misurare i tempi reali** |\n| **1 — Basso rischio** | Sviluppo, test, VM non critiche | Affinare la procedura, formare il personale |\n| **2 — Medio** | Produzione non critica, servizi ridondati | |\n| **3 — Critico** | Domain controller, database, applicativi core | Finestra concordata, rollback pronto |\n\n**Regole trasversali:**\n\n- Dalla misura dell'ondata 0 si ricava il throughput reale (GB/ora) e si dimensionano le finestre. Non stimare a occhio.\n- I **domain controller** vanno migrati uno alla volta, verificando la replica AD tra uno e l'altro. Mai spegnerli tutti insieme.\n- I cluster applicativi (SQL Always On, cluster di failover) si migrano un nodo per volta.\n- **Non cancellare la VM sorgente.** Lasciarla spenta e intatta per il periodo di rollback concordato (tipicamente 2–4 settimane).\n- ⚠️ **Mai avviare la stessa VM contemporaneamente su VMware e Proxmox.** Con i metodi che condividono i file su share, questo corrompe il disco.\n\n---",
   "troncato": 0
  },
+ "§12": {
+  "titolo": "Parte 12 — Backup e ripristino",
+  "file": "manuale/12-backup.md",
+  "riga": 1,
+  "parte": "Parte 12",
+  "testo": "Le sezioni di questa parte del manuale:\n\n- **§12.1 Che cosa protegge un backup, e che cosa no**\n- **§12.2 Dimensionare il Proxmox Backup Server**\n- **§12.3 Che cosa dà PBS 4.2**\n- **§12.4 Datastore, namespace e organizzazione**\n- **§12.5 Modalità di backup**\n- **§12.6 Fleecing**\n- **§12.7 Prune, garbage collection e verify**\n- **§12.8 Copie remote, immutabilità e cifratura**\n- **§12.9 Il backup della configurazione dell'host**\n- **§12.10 Ripristinare**\n- **§12.11 Veeam: il vincolo, e come conviverci**\n- **§12.12 Impostazioni di backup per carico di lavoro**",
+  "troncato": 0
+ },
  "§12.1": {
   "titolo": "§12.1 Che cosa protegge un backup, e che cosa no",
   "file": "manuale/12-backup.md",
@@ -142,6 +150,14 @@ FONTI = {
   "testo": "Sono tre operazioni diverse che vengono spesso confuse, e la confusione produce datastore che si riempiono senza che nessuno capisca perché.\n\n| Operazione | Che cosa fa | Libera spazio? |\n|---|---|---|\n| **Prune** | Rimuove i **riferimenti** agli snapshot da non conservare | **No** |\n| **Garbage collection** | Cancella i **chunk** che nessuno referenzia più | **Sì** |\n| **Verify** | Rilegge i chunk e ne confronta gli hash | No: dimostra che i dati sono integri |\n\n> ⚠️ **Il prune da solo non libera un byte.** Cancella l'indice, non i dati. Chi vede il datastore pieno dopo aver ridotto la retention sta aspettando una garbage collection che non è pianificata.\n\n`keep-last`, `keep-hourly`, `keep-daily`, `keep-weekly`, `keep-monthly`, `keep-yearly`. **Ogni opzione copre solo il proprio periodo e non tiene conto di quanto già conservato dalle altre**: si sommano, non si sovrappongono.\n\nRiferimento di partenza per la produzione: **7 giornalieri, 4 settimanali, 3 mensili**. Requisiti di conformità ne chiedono molti di più, e vanno chiesti al cliente prima di configurare (non dopo).\n\nLa GC lavora in due fasi: **marca** aggiornando l'`atime` di ogni chunk ancora referenziato, poi **spazza** cancellando i chunk il cui `atime` è più vecchio del taglio — **24 ore e 5 minuti** prima dell'inizio, o l'inizio del backup attivo più vecchio.\n\nQuella finestra apparentemente arbitraria dipende da `relatime`, il comportamento predefinito dei filesystem Linux, che aggiorna l'`atime` solo se è più vecchio di 24 ore. È un margine di sicurezza, non un ritardo da eliminare.",
   "troncato": 1
  },
+ "§12.8": {
+  "titolo": "§12.8 Copie remote, immutabilità e cifratura",
+  "file": "manuale/12-backup.md",
+  "riga": 144,
+  "parte": "Parte 12",
+  "testo": "**Sync job.** Replicano un datastore verso un altro PBS, in `pull` (il remoto viene a prendere) o `push` (il locale spinge). Dalla 4.2 sono paralleli, e quindi molto più rapidi.\n\n**La direzione ha un significato di sicurezza.** Un PBS di destinazione che va a *prendere* i dati non ha bisogno di credenziali scrivibili sul sistema di produzione: se la produzione viene compromessa, l'attaccante non trova da lì le chiavi per cancellare la copia remota.\n\n**S3.** Dalla 4.2 il supporto a object storage S3-compatibile è **uscito dal technology preview**. È la strada più semplice per la copia immutabile: con **Object Lock** un backup non può essere cancellato prima della scadenza, nemmeno da chi ha le credenziali.\n\n**Cifratura lato client.** I dati vengono cifrati con AES-256-GCM **prima** di lasciare il nodo Proxmox: chi accede al datastore non legge nulla.\n\n> ⚠️ **Chi perde la chiave di cifratura ha perso i backup.** Non esiste recupero. La chiave va conservata **fuori** dal sistema che protegge — stampata in cassaforte, o in un gestore di segreti separato — e la procedura di recupero va provata almeno una volta.",
+  "troncato": 0
+ },
  "§14.7": {
   "titolo": "§14.7 Passo passo — zona VLAN (lo scenario più frequente)",
   "file": "manuale/14-sdn.md",
@@ -163,21 +179,21 @@ FONTI = {
   "file": "manuale/15-firewall.md",
   "riga": 31,
   "parte": "Parte 15",
-  "testo": "Perché il firewall protegga davvero una VM servono **due abilitazioni distinte**:\n\n1. Il firewall **generale**, a livello datacenter o nodo\n2. Il flag **Firewall sulla singola scheda di rete** della VM\n\nManca uno dei due e non filtra nulla. È la causa numero uno delle segnalazioni \"il firewall non funziona\".",
+  "testo": "Perché il firewall protegga davvero una VM servono **due abilitazioni distinte**:\n\n1. Il firewall **generale**, a livello datacenter o nodo\n2. Il flag **Firewall sulla singola scheda di rete** della VM\n\nManca uno dei due e non filtra nulla. È la causa numero uno delle segnalazioni \"il firewall non funziona\".\n\nAnche fra datacenter e host gli interruttori sono due, e **i valori predefiniti sono opposti**: al datacenter il firewall nasce **spento**, sull'host nasce **acceso** e si scrive nella configurazione solo se qualcuno lo tocca. Quindi basta accendere il datacenter perché ogni host filtri, salvo quelli dove è scritto `enable: 0`. La politica in ingresso è una sola, e sta al datacenter.",
   "troncato": 0
  },
  "§15.4": {
   "titolo": "§15.4 Passo passo — attivare il firewall senza chiudersi fuori",
   "file": "manuale/15-firewall.md",
-  "riga": 40,
+  "riga": 42,
   "parte": "Parte 15",
-  "testo": "Il firewall è **disattivato per default**. Attivarlo senza preparazione è il modo più rapido per perdere l'accesso al cluster.\n\n**Passo 0 — Aprire una sessione SSH verso un nodo e lasciarla aperta.** Se qualcosa va storto è l'unica via di rientro.\n\n**Passo 1 — Definire l'IPSet `management`.**\n`Datacenter → Firewall → IPSet → Create`, nome **`management`**. Aggiungere le reti da cui si amministra il cluster: la LAN dell'ufficio, la VPN, la subnet dei nodi.\n\nQuesto IPSet ha un significato speciale: con la policy in ingresso su DROP, restano comunque consentiti verso **gli host** i servizi di gestione **provenienti dagli indirizzi elencati qui**.\n\n**Passo 2 — Controllare le regole di default.** Con policy in ingresso o in uscita su DROP/REJECT restano sempre permessi:\n\n- il traffico sull'interfaccia di loopback\n- le connessioni già stabilite\n- il protocollo IGMP\n- dagli host di gestione: TCP 8006 (interfaccia web), 5900-5999 (console VNC), 3128 (proxy SPICE), 22 (SSH), 60000-60050 (migrazione)\n\n**Passo 3 — Attivare il firewall a livello datacenter.**\n`Datacenter → Firewall → Options → Firewall: Yes`.\nLasciare per ora `Input Policy: DROP` e `Output Policy: ACCEPT`.\n\n**Passo 4 — Verificare l'accesso** dall'interfaccia web e dalla sessione SSH già aperta, poi da una **nuova** sessione.\n\n**Passo 5 — Aggiungere le regole per gli altri servizi** che devono raggiungere i nodi: backup, monitoraggio, NTP, storage.\n\n**Passo 6 — Solo dopo**, abilitare il firewall sulle singole VM.",
-  "troncato": 0
+  "testo": "Il firewall è **disattivato per default**. Attivarlo senza preparazione è il modo più rapido per perdere l'accesso al cluster.\n\n**Passo 0 — Aprire una sessione SSH verso un nodo e lasciarla aperta.** Se qualcosa va storto è l'unica via di rientro.\n\n**Passo 1 — Definire l'IPSet `management`.**\n`Datacenter → Firewall → IPSet → Create`, nome **`management`**. Aggiungere le reti da cui si amministra il cluster: la LAN dell'ufficio, la VPN, la subnet dei nodi.\n\nQuesto IPSet ha un significato speciale: con la policy in ingresso su DROP, restano comunque consentiti verso **gli host** i servizi di gestione **provenienti dagli indirizzi elencati qui**.\n\n**Passo 2 — Controllare le regole di default.** Con policy in ingresso o in uscita su DROP/REJECT restano sempre permessi:\n\n- il traffico sull'interfaccia di loopback\n- le connessioni già stabilite\n- il protocollo IGMP\n- dagli host di gestione: TCP 8006 (interfaccia web), 5900-5999 (console VNC), 3128 (proxy SPICE), 22 (SSH), 60000-60050 (migrazione)\n\nLa rete locale del nodo (`pve-firewall localnet`) è sempre fra gli host di gestione, anche senza l'IPSet: chi sta lì entra comunque, chi amministra da un'altra rete o dalla VPN no.\n\n**Passo 3 — Attivare il firewall a livello datacenter.**\n`Datacenter → Firewall → Options → Firewall: Yes`.\nLasciare per ora `Input Policy: DROP` e `Output Policy: ACCEPT`.\n\n**Passo 4 — Verificare l'accesso** dall'interfaccia web e dalla sessione SSH già aperta, poi da una **nuova** sessione.",
+  "troncato": 1
  },
  "§15.5": {
   "titolo": "§15.5 Le voci del menu, livello per livello",
   "file": "manuale/15-firewall.md",
-  "riga": 68,
+  "riga": 72,
   "parte": "Parte 15",
   "testo": "| Voce | Contenuto |\n|---|---|\n| **Firewall** | Regole valide per **tutti** i nodi del cluster |\n| **Options** | Abilitazione generale, policy di input/output/forward, log |\n| **Security Group** | Gruppi di regole riutilizzabili |\n| **Alias** | Nomi simbolici per indirizzi e reti |\n| **IPSet** | Insiemi di indirizzi, incluso lo speciale `management` |\n\n| Voce | Contenuto |\n|---|---|\n| **Firewall** | Regole specifiche di quel nodo — **prevalgono** su quelle del datacenter |\n| **Options** | Policy del nodo, log, NDP, `nftables`, protezione SMURF, filtro TCP flags |\n| **Log** | Traffico registrato |\n\n| Voce | Contenuto |\n|---|---|\n| **Firewall** | Regole della VM |\n| **Options** | Abilitazione, policy, DHCP, NDP, Router Advertisement, IP Filter, MAC filter |\n| **Alias** e **IPSet** | Definizioni locali alla VM |\n| **Log** | Traffico registrato |",
   "troncato": 0
@@ -206,6 +222,14 @@ FONTI = {
   "testo": "Ogni job di backup ha un'opzione `notification-mode` con due valori:\n\n| Modalità | Comportamento |\n|---|---|\n| `notification-system` | Usa il sistema di notifiche globale, con matcher e target. **È quella da usare** |\n| `legacy-sendmail` | Manda l'email direttamente all'indirizzo scritto nel job, **ignorando ogni matcher e target**. Comportamento delle versioni precedenti alla 8.1 |\n\n> La modalità legacy **potrebbe essere rimossa** in una release futura. Se sul cluster ci sono job che la usano ancora, vanno convertiti — altrimenti un giorno gli avvisi di backup smettono di arrivare senza che nessuno cambi nulla.",
   "troncato": 0
  },
+ "§17.11": {
+  "titolo": "§17.11 Quali soglie allertare davvero",
+  "file": "manuale/17-log.md",
+  "riga": 226,
+  "parte": "Parte 17",
+  "testo": "Un monitoraggio che allerta su tutto viene ignorato entro un mese. Il minimo utile:\n\n| Soglia | Perché |\n|---|---|\n| **Storage oltre il 75%** | Sopra si perde il margine per snapshot e riequilibri; a saturazione i guest ricevono errori di I/O |\n| **Datastore PBS oltre il 75%** | La garbage collection ha bisogno di spazio per lavorare |\n| **Backup fallito**, o non eseguito nelle ultime 24 h | L'assenza di backup non genera errori: genera silenzio |\n| **Verify fallito** | È l'unico segnale di corruzione prima del ripristino |\n| **Quorum perso** o nodo non quorato | §3.4 |\n| **Stato ZFS diverso da ONLINE**, o Ceph diverso da `HEALTH_OK` | `HEALTH_WARN` va allertato: quando è `ERR` di solito è tardi |\n| SMART: settori riallocati **in crescita** | Il valore assoluto conta meno della tendenza |\n| Certificato in scadenza entro 30 giorni | — |\n| Latenza corosync in aumento | È il preallarme del self-fencing |",
+  "troncato": 0
+ },
  "§18.1": {
   "titolo": "§18.1 Le sette misure che valgono più di tutte le altre",
   "file": "manuale/18-sicurezza.md",
@@ -219,16 +243,32 @@ FONTI = {
   "file": "manuale/19-esercizio.md",
   "riga": 3,
   "parte": "Parte 19",
-  "testo": "**Un hypervisor non aggiornato è il problema più comune che si trova nei parchi esistenti**, e la ragione è quasi sempre la stessa: nessuno ha mai deciso *quando* si aggiorna, quindi non si aggiorna mai.\n\nLa decisione da prendere in fase di progetto, e da scrivere:\n\n| Cosa | Cadenza consigliata | Riavvio |\n|---|---|---|\n| Patch di sicurezza Debian | Automatiche, senza riavvio (§18.4) | No |\n| Aggiornamenti Proxmox | **Mensile o trimestrale**, in finestra pianificata | Solo se kernel o microcodice |\n| Versione maggiore (9 → 10) | Entro 6-12 mesi dall'uscita, mai il primo mese | Sì |\n| Firmware di server e array | Annuale, o quando risolve un problema noto | Sì |\n\n**Il riavvio serve solo per kernel e microcodice.** Tutto il resto si applica a caldo. Ma un nodo che non si riavvia da un anno è un nodo che sta usando un kernel vecchio di un anno, e che nessuno ha mai visto ripartire: il primo riavvio dopo un guasto è il momento peggiore per scoprire che non riparte.\n\n```bash\napt update && apt full-upgrade\npveversion -v            # cosa gira davvero adesso\n```\n\n**Tutti i nodi dallo stesso repository, e il giro si finisce.** Un cluster lasciato a metà aggiornamento, o con un nodo su un repository diverso, ha QEMU diversi: le VM create sui nodi più avanti non migrano e non ripartono sugli altri, né a mano né con l'HA (§1.6, §3.2). Il giro di aggiornamento si chiude nella stessa finestra, su tutti i nodi.",
-  "troncato": 0
+  "testo": "**Un hypervisor non aggiornato è il problema più comune che si trova nei parchi esistenti**, e la ragione è quasi sempre la stessa: nessuno ha mai deciso *quando* si aggiorna, quindi non si aggiorna mai.\n\nLa decisione da prendere in fase di progetto, e da scrivere:\n\n| Cosa | Cadenza consigliata | Riavvio |\n|---|---|---|\n| Patch di sicurezza Debian | Automatiche, senza riavvio (§18.4) | No |\n| Aggiornamenti Proxmox | **Mensile o trimestrale**, in finestra pianificata | Solo se kernel o microcodice |\n| Versione maggiore (9 → 10) | Entro 6-12 mesi dall'uscita, mai il primo mese | Sì |\n| Firmware di server e array | Annuale, o quando risolve un problema noto | Sì |\n\n**Il riavvio serve solo per kernel e microcodice.** Tutto il resto si applica a caldo. Ma un nodo che non si riavvia da un anno è un nodo che sta usando un kernel vecchio di un anno, e che nessuno ha mai visto ripartire: il primo riavvio dopo un guasto è il momento peggiore per scoprire che non riparte.\n\n```bash\napt update && apt full-upgrade\npveversion -v            # cosa gira davvero adesso\n```\n\n> ⚠️ **Prima di riavviare su un kernel nuovo, `dkms status`.** I driver che non arrivano con Proxmox (schede di rete, controller, GPU) vanno ricompilati per ogni kernel, e se la compilazione è fallita l'aggiornamento finisce lo stesso: il nodo riparte senza rete o senza storage. Ogni modulo deve risultare `installed` per il kernel del prossimo avvio.",
+  "troncato": 1
  },
  "§19.3": {
   "titolo": "§19.3 Aggiornare un cluster senza fermare le VM",
   "file": "manuale/19-esercizio.md",
-  "riga": 35,
+  "riga": 37,
   "parte": "Parte 19",
   "testo": "**Un nodo alla volta, verificando ognuno prima di passare al successivo.** Aggiornare tutto insieme è il modo documentato di ritrovarsi con un cluster rotto e nessun nodo funzionante da cui capire cosa è successo.\n\n```bash\n# ── PRIMA: solo se c'è Ceph ────────────────────────────────\nceph osd set noout\nceph osd set norebalance\nceph osd set norecover\nceph osd set noscrub\nceph osd set nodeep-scrub\n\n# ── PER OGNI NODO, uno alla volta ──────────────────────────\nha-manager crm-command node-maintenance enable <nodo>\n# attendere che i guest si siano spostati: ha-manager status\n\napt update && apt full-upgrade\nreboot                                   # se serve\n\n# a nodo tornato: verificare PRIMA di procedere\npvecm status                             # quorato, entrambi i link\npvesm status                             # tutti gli storage online\nceph -s                                  # se presente: nessun OSD down inatteso\n\nha-manager crm-command node-maintenance disable <nodo>\npveversion -v                            # alla fine: uguale su tutti i nodi\n\n# ── DOPO l'ultimo nodo, se c'è Ceph ────────────────────────\nceph osd unset norecover                 # per primo: lascia recuperare\n# attendere HEALTH_OK, poi:\nceph osd unset noout\nceph osd unset norebalance\nceph osd unset noscrub\nceph osd unset nodeep-scrub\n```",
   "troncato": 1
+ },
+ "§19.4": {
+  "titolo": "§19.4 Aggiornamento di versione maggiore",
+  "file": "manuale/19-esercizio.md",
+  "riga": 84,
+  "parte": "Parte 19",
+  "testo": "Non si improvvisa. La regola operativa:\n\n- **tutti i nodi devono essere alla versione più recente della release attuale** prima di iniziare;\n- si segue la pagina di upgrade ufficiale della versione specifica, che elenca le rotture note;\n- si esegue `pve<N>to<N+1>` (lo strumento di verifica preliminare) e si risolve **tutto** quello che segnala;\n- **non il primo mese** dopo l'uscita: le prime settimane servono a far emergere i problemi sugli altri;\n- backup verificato, e un piano di rientro scritto.\n\n**Le rotture da controllare prima**, sulla base di quelle della 8 → 9: possibili rinomine delle interfacce di rete, cambio del formato dei repository, rimozione di funzioni (GlusterFS), cambio dei privilegi richiesti da alcune operazioni.\n\n**Il salto 8 → 9 provato in laboratorio** (27/09/2026, documento LAB-2): due nodi da 8.4 a 9.2, con `pve8to9` e i repository portati da bookworm a trixie. Riuscito. L'unico inciampo: il disco di sistema da 15 GB, dopo l'aggiornamento, era **pieno al 100%**, e un pacchetto da 1 MB non si installava più. Da qui una riga fissa in coda a ogni aggiornamento maggiore:\n\n```bash\ndf -h /                                 # prima e dopo: lo spazio della radice\napt-get clean\njournalctl --vacuum-size=50M\n```",
+  "troncato": 0
+ },
+ "§19.7": {
+  "titolo": "§19.7 La manutenzione periodica",
+  "file": "manuale/19-esercizio.md",
+  "riga": 134,
+  "parte": "Parte 19",
+  "testo": "Cosa controllare, e quando. È anche la traccia di un rapporto di manutenzione.\n\n**Ogni mese**\n\n- [ ] Aggiornamenti disponibili, e applicati secondo la cadenza concordata\n- [ ] `zpool status` / `ceph -s` — nessun errore, nessun degrado\n- [ ] SMART dei dischi: nessun settore riallocato in crescita\n- [ ] Backup: **tutti** i job riusciti, e i verify pure\n- [ ] Spazio: nessuno storage oltre il 75%, datastore PBS compreso\n- [ ] Log: nessun `pvestatd`, `corosync` o `qmp` ricorrente\n\n**Ogni trimestre**\n\n- [ ] **Prova di ripristino** con misura del tempo (§12.10.1)\n- [ ] `pvecm status` e `corosync-cfgtool -s`: entrambi i link ancora attivi\n- [ ] Utenti e token: chi non serve più va rimosso, i token scaduti pure\n- [ ] Certificati: scadenze in arrivo\n- [ ] Le notifiche arrivano davvero a qualcuno che le legge\n\n**Ogni anno**\n\n- [ ] Firmware di server, schede di rete e array\n- [ ] Prova di spegnimento e riaccensione ordinata dell'intero cluster\n- [ ] Revisione del dimensionamento: la crescita è quella prevista?\n- [ ] Revisione della documentazione: corrisponde ancora a com'è fatto il sistema?",
+  "troncato": 0
  },
  "§2.1": {
   "titolo": "§2.1 Prima di avviare l'installazione",

@@ -126,23 +126,38 @@ def raccogli(vc: VCenter, quante: int, host_minimi: int) -> dict:
     fuori = {"versione_strumento": "1.0", "raccolto_il": int(time.time()),
              "sorgente": "vcenter", "host_vcenter": vc.base, "errori": []}
 
+    def elenco(cosa: str, percorso: str, **parametri):
+        """Una lista, o None se non si è letta: e allora si scrive perché. Un
+        errore preso per una lista vuota diventava «nessuna» nel questionario."""
+        v = vc.get(percorso, **parametri)
+        if isinstance(v, list):
+            return v
+        fuori["errori"].append(f"{cosa}: " + str((v or {}).get("_errore") or "nessuna risposta" if isinstance(v, dict)
+                                                 else "nessuna risposta"))
+        return None
+
     avanzamento("host, cluster, datastore, reti")
-    host = vc.get("/api/vcenter/host") or []
+    host = elenco("host", "/api/vcenter/host") or []
     fuori["host"] = host
-    fuori["cluster"] = vc.get("/api/vcenter/cluster") or []
-    fuori["datastore"] = vc.get("/api/vcenter/datastore") or []
-    fuori["rete"] = vc.get("/api/vcenter/network") or []
+    fuori["cluster"] = elenco("cluster", "/api/vcenter/cluster") or []
+    fuori["datastore"] = elenco("datastore", "/api/vcenter/datastore") or []
+    fuori["rete"] = elenco("rete", "/api/vcenter/network") or []
 
     # Le VM per host: si chiedono filtrate, cosi' il campione per host e' gratis.
-    per_host = {}
+    per_host, parziale = {}, not host
     for h in host:
         hid = h.get("host")
-        vms = vc.get("/api/vcenter/vm", **{"hosts": hid}) or []
-        per_host[hid] = [v for v in vms if isinstance(v, dict)]
+        vms = elenco(f"macchine dell'host {h.get('name', hid)}", "/api/vcenter/vm", **{"hosts": hid})
+        parziale = parziale or vms is None
+        per_host[hid] = [v for v in vms or [] if isinstance(v, dict)]
         avanzamento(f"host {h.get('name', hid)}: {len(per_host[hid])} macchine")
     fuori["vm_per_host"] = {h: len(v) for h, v in per_host.items()}
     totale = sum(len(v) for v in per_host.values())
     fuori["vm_totali"] = totale
+    fuori["vm_elenco_parziale"] = parziale
+    # Le vCLS di vCenter stanno nel totale: chi conta le macchine le toglie.
+    fuori["vm_servizio"] = sum(1 for v in per_host.values() for x in v
+                               if str(x.get("name") or "").lower().startswith(("vcls-", "vcls_")))
 
     scelte = campiona(per_host, quante, host_minimi) if quante else \
         [(h, v) for h, vs in per_host.items() for v in vs]
@@ -158,6 +173,9 @@ def raccogli(vc: VCenter, quante: int, host_minimi: int) -> dict:
         # chiamate invece di una, e per giunta le liste dei dischi tornavano
         # solo gli identificativi (verificato sul campo il 2026-09-10).
         d = {"lista": v, "host": hid, "intera": vc.get(f"/api/vcenter/vm/{vid}")}
+        if not isinstance(d["intera"], dict) or "_errore" in d["intera"]:
+            motivo = (d["intera"] or {}).get("_errore") if isinstance(d["intera"], dict) else "nessuna risposta"
+            fuori["errori"].append(f"macchina {v.get('name', vid)}: dettaglio non letto ({motivo})")
         # Queste due no: stanno fuori dalla macchina, e sulle VM spente
         # rispondono 503 — che è un'informazione, non un errore.
         d["tools"] = vc.get(f"/api/vcenter/vm/{vid}/tools")

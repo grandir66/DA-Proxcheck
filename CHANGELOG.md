@@ -2,6 +2,39 @@
 
 Cosa è cambiato e **perché**, per chi non usa git. Più recenti in alto.
 
+## [Non rilasciato] — 2026-12-29 — Secondo giro di revisione: rilievi falsi e controlli muti
+
+- **Rete di migrazione**: Proxmox la restituisce come oggetto e lo strumento cercava un testo. Rete uguale a quella di corosync e
+  traffico in chiaro non si segnalavano. Se le opzioni non si leggono, ora il controllo tace.
+- **Firewall**: sull'host `enable` assente vale acceso, non spento; la politica in ingresso si legge dal cluster. Sono riconosciute
+  la macro SSH, gli intervalli di porte, le regole spente e l'IPSet `management`. «Ci si chiude fuori» passa da bloccante a da
+  valutare, perché Proxmox apre da solo alla propria rete locale.
+- **Una macchina non letta non riceve consigli**: prima ogni valore predefinito diventava un rilievo, con il comando pronto. Un nodo
+  che non ha risposto non è più «diverso» dagli altri, e i nodi per l'alta affidabilità si contano dal cluster.
+- **Il rapporto dichiara le letture fallite**: stavano solo nell'inventario.
+- **Raccolta vCenter**: gli errori si scrivono. Il questionario prende il totale vero delle macchine, e «Nessuna» si scrive solo se si
+  sono viste tutte. Una macchina non letta non è più «0 GB, caso ordinario».
+- **Prova su un nodo vero**: i backup falliti si contano su tutti i giri dei 14 giorni (prima solo sugli ultimi 200) e, se l'elenco è
+  troncato, il rapporto dice quanti giorni copre. Con la raccolta da un nodo solo non si scrive più «ssh fallito» per nodi mai
+  provati, e la rete di migrazione si giudica lo stesso.
+- **Questionario**: `id` e `numero` delle righe sono protetti prima di finire in pagina.
+
+## [Non rilasciato] — 2026-12-29 — Anomalie di repository, destinazioni di backup e moduli (raccolta 2.2)
+
+Richiesta di Riccardo. Tre punti dove la configurazione sembra a posto e il guasto si scopre il giorno in cui serve.
+
+- **Repository**: file che apt non legge, versione di Debian sbagliata, sicurezza Debian mancante, Ceph enterprise senza
+  sottoscrizione, terze parti, doppioni; elenco dei pacchetti fermo o fallito (con quello «0 aggiornamenti» non vuol dire niente).
+- **Destinazioni di backup** (categoria nuova «Backup»): job verso storage inesistente, spento, che non accetta backup o assente su
+  un nodo; conservazione mancante; spazio oltre il 75%; esito degli ultimi 14 giorni; verifiche fallite o mai fatte; guest con un
+  job ma senza un backup recente.
+- **Moduli**: DKMS non compilati per il kernel del prossimo avvio, kernel bloccato, microcode assente, ZFS diverso dai suoi comandi,
+  moduli esterni, firmware delle schede diverso fra i nodi.
+- **Host singolo**: i job di backup non venivano guardati affatto. Se sono tutti spenti ora è BLOCCANTE.
+- **Riavvio pendente**: i kernel si confrontavano come testo, e 6.8.12-10 risultava più vecchio di 6.8.12-9.
+- Le raccolte vecchie restano leggibili: un rilievo dice che cosa non è stato controllato.
+- **Da provare su un nodo vero prima di pubblicare**: il collector legge comandi nuovi, i formati vengono dai sorgenti di Proxmox.
+
 ## [Non rilasciato] — 2026-12-29 — Quello che non si è letto non è quello che manca
 
 - **Una lettura `pvesh` fallita si vede** in «Dati non raccolti», col codice di uscita e il messaggio. Prima spariva, e l'audit

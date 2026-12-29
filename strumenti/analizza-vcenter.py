@@ -70,15 +70,25 @@ HW_MINIMO = 14
 GB = 1024 ** 3
 
 
+def letto(valore) -> dict:
+    """Il dettaglio di una macchina, o vuoto se la chiamata è fallita:
+    `raccogli-vcenter.py` scrive `{"_errore": …}` al posto della risposta."""
+    return valore if isinstance(valore, dict) and "_errore" not in valore else {}
+
+
+def elenco_letto(valore) -> list:
+    return valore if isinstance(valore, list) else []
+
+
 def macchine(dati: dict) -> list:
     """Le macchine da migrare: quelle di servizio non contano."""
     fuori = []
     for vid, v in (dati.get("vm") or {}).items():
-        i = v.get("intera") or {}
+        i = letto(v.get("intera"))
         nome = i.get("name") or (v.get("lista") or {}).get("name") or vid
         if RE_SERVIZIO.match(nome):
             continue
-        fuori.append({"id": vid, "nome": nome, "host": v.get("host"), "intera": i,
+        fuori.append({"id": vid, "nome": nome, "host": v.get("host"), "intera": i, "letta": bool(i),
                       "tools": v.get("tools") if isinstance(v.get("tools"), dict) else {},
                       "acceso": (v.get("lista") or {}).get("power_state") == "POWERED_ON"})
     return sorted(fuori, key=lambda x: x["nome"].lower())
@@ -107,6 +117,10 @@ def controlla(m: dict, esito) -> None:
     """I rilievi sulla macchina sorgente. Ognuno nomina il campo che lo decide."""
     A = f"VM {m['nome']}"
     i = m["intera"]
+    if not m.get("letta", True):
+        esito.add(ATTENZIONE, A, "Dettaglio non letto da vCenter: dischi, snapshot e hardware di questa macchina "
+                                 "vanno guardati a mano, o la raccolta va rifatta.", "manuale §11.2")
+        return
 
     delta = su_delta(m)
     if delta:
@@ -157,6 +171,8 @@ def metodo(m: dict) -> tuple:
     La scelta è deterministica e il criterio si dichiara: chi legge deve poter
     dire «no, questa la faccio diversamente» sapendo su cosa mi sono basato.
     """
+    if not m.get("letta", True):
+        return "Da rilevare", "il dettaglio della macchina non è stato letto: senza i dischi non si sceglie", []
     gb = capacita_gb(m)
     note = []
     if su_delta(m):
@@ -188,6 +204,16 @@ def precompila(dati: dict) -> dict:
     """Le risposte che la raccolta vSphere sa dare, con la loro origine."""
     mm = macchine(dati)
     campi, origine = {}, {}
+    # Quante sono DAVVERO: `vm_totali` conta anche le vCLS. «Nessuna» e la somma
+    # dei dischi valgono solo se si sono viste tutte (PXM-23).
+    servizio = dati.get("vm_servizio")
+    if servizio is None:
+        servizio = len(dati.get("vm") or {}) - len(mm)
+    totale = max((dati.get("vm_totali") or 0) - servizio, len(mm))
+    lette = [m for m in mm if m["letta"]]
+    elenco_intero = not dati.get("vm_elenco_parziale")
+    complete = elenco_intero and len(lette) == totale
+    campione = "" if complete else f" — viste {len(lette)} macchine su {totale}"
 
     def metti(chiave, valore, come):
         if valore not in (None, ""):
@@ -201,30 +227,35 @@ def precompila(dati: dict) -> dict:
     # /^(no|nessun[ao]?|niente)$/. «Nessuna: tutti i dischi sono VMDK» sarebbe
     # stata letta come un elenco di RDM, cioe' un blocco. Visto il 2026-09-11
     # sullo schermo, non nei test: i test provavano il file, non il modello.
-    host = dati.get("host") or []
-    metti("esxi_host_numero.numero", str(len(host)), f"{len(host)} host letti da vCenter")
+    host = elenco_letto(dati.get("host"))
+    if host:
+        metti("esxi_host_numero.numero", str(len(host)), f"{len(host)} host letti da vCenter")
 
-    tot_gb = sum(capacita_gb(m) for m in mm)
-    metti("vm_numero_tb.vm", str(len(mm)), "conteggio delle macchine (escluse le vCLS)")
-    metti("vm_numero_tb.tb", f"{tot_gb / 1024:.1f}", "somma dei dischi dalla raccolta")
+    if elenco_intero and totale:
+        metti("vm_numero_tb.vm", str(totale), "conteggio delle macchine (escluse le vCLS)")
+    if complete and totale:
+        metti("vm_numero_tb.tb", f"{sum(capacita_gb(m) for m in mm) / 1024:.1f}", "somma dei dischi dalla raccolta")
+    vuoto = "Nessuna" if complete and totale else ""
 
     con_delta = [m["nome"] for m in mm if su_delta(m)]
-    metti("sp_snapshot", _elenco(con_delta, "Nessuna"),
-          "riconosciuti dal nome del file di backing (…-000001.vmdk)")
+    metti("sp_snapshot", _elenco(con_delta, vuoto),
+          "riconosciuti dal nome del file di backing (…-000001.vmdk)" + campione)
 
     con_rdm = [m["nome"] for m in mm
                for d in dischi(m) if "RDM" in str((d.get("backing") or {}).get("type") or "")]
-    metti("sp_rdm", _elenco(sorted(set(con_rdm)), "Nessuna"), "tipo di backing di ogni disco")
+    metti("sp_rdm", _elenco(sorted(set(con_rdm)), vuoto), "tipo di backing di ogni disco" + campione)
 
     # I datastore col nome «difficile» bloccano l'import (§11.13).
-    brutti = [d.get("name", "") for d in (dati.get("datastore") or [])
+    depositi = elenco_letto(dati.get("datastore"))
+    brutti = [d.get("name", "") for d in depositi
               if re.search(r"[+&%#'\"]|\s{2,}", str(d.get("name") or ""))]
-    metti("caratteri_speciali_vm", _elenco(brutti, "Nessuno"),
-          f"{len(dati.get('datastore') or [])} datastore letti da vCenter")
+    if depositi:
+        metti("caratteri_speciali_vm", _elenco(brutti, "Nessuno"), f"{len(depositi)} datastore letti da vCenter")
 
-    vsan = [d.get("name", "") for d in (dati.get("datastore") or [])
+    vsan = [d.get("name", "") for d in depositi
             if str(d.get("type") or "").upper() == "VSAN"]
-    metti("feat_vsan", "Sì" if vsan else "No", "tipo dei datastore")
+    if depositi:
+        metti("feat_vsan", "Sì" if vsan else "No", "tipo dei datastore")
     if vsan:
         metti("vsan_vm", _elenco(vsan, ""), "datastore vSAN: le VM che ci stanno sopra vanno spostate prima")
 
@@ -254,9 +285,12 @@ def classe(m: dict) -> tuple:
     """In quale gruppo va spostata: (ordine, etichetta, perché).
 
     Tre gruppi, nell'ordine di §11.8: prima le innocue, poi le ordinarie, i
-    database e i domain controller per ultimi.
+    database e i domain controller per ultimi. Fuori dai tre, quelle che non
+    si sono lette.
     """
     nome = m["nome"]
+    if not m.get("letta", True):
+        return (3, "da rilevare", "il dettaglio non è stato letto: senza i dischi non si pianifica")
     if INDIZI_PROVA.search(nome):
         return (0, "prova o template", f"il nome «{nome}» dice che non è produzione")
     if not m["acceso"]:
@@ -331,7 +365,7 @@ def sezione_ondate_md(mm: list) -> list:
             r.append(f"**{m['nome']}** da sola: {capacita_gb(m)} GB. Una macchina di questa taglia in fila "
                      f"con le altre blocca la serata; si pianifica per sé, con la sua finestra.  ")
             r.append("")
-        r += an._tab([(m["nome"], f"{capacita_gb(m)} GB", len(dischi(m)), metodo(m)[0],
+        r += an._tab([(m["nome"], f"{capacita_gb(m)} GB" if m.get("letta", True) else "?", len(dischi(m)) or "?", metodo(m)[0],
                        "sì" if su_delta(m) else "—") for m in o_["macchine"]],
                      ("Macchina", "Dischi totali", "N. dischi", "Metodo", "Snapshot da consolidare"))
     return r
@@ -365,7 +399,7 @@ def scrivi(dati: dict, esito, mm: list, percorso: Path, intest: dict) -> None:
         r += an._tab([(
             f"{(i_.get('cpu') or {}).get('count', '?')} vCPU",
             f"{round(((i_.get('memory') or {}).get('size_MiB') or 0) / 1024)} GB RAM",
-            f"{capacita_gb(m)} GB su {len(dischi(m))} dischi",
+            f"{capacita_gb(m)} GB su {len(dischi(m))} dischi" if m.get("letta", True) else "non letti",
             f"VMX_{hw:02d}" if hw else "?",
             (i_.get("boot") or {}).get("type", "?"),
             str(i_.get("guest_OS") or "?"),
@@ -380,6 +414,7 @@ def scrivi(dati: dict, esito, mm: list, percorso: Path, intest: dict) -> None:
                            x.messaggio, x.fonte) for x in sorted(suoi, key=lambda y: an.ORDINE_LIV[y.livello])],
                          ("", "Rilievo", "Fonte"))
     r += sezione_ondate_md(mm)
+    r += an.sezione_letture_md({"errori": dati.get("errori")})
     r += an.sezione_regole_md(esito)
     r += an._piede_md()
     percorso.write_text("\n".join(r), encoding="utf-8")
@@ -408,8 +443,8 @@ def main() -> int:
         "Sorgente": dati.get("host_vcenter", "?"),
         "Macchine nell'impianto": dati.get("vm_totali", "?"),
         "Macchine analizzate": f"{len(mm)}" + (f" (escluse {servizio} di servizio vCLS)" if servizio else ""),
-        "Host ESXi": len(dati.get("host") or []),
-        "Datastore": len(dati.get("datastore") or []),
+        "Host ESXi": len(elenco_letto(dati.get("host"))) or "non letti",
+        "Datastore": len(elenco_letto(dati.get("datastore"))) or "non letti",
         "Raccolto il": an.datetime.fromtimestamp(dati.get("raccolto_il", 0)).strftime("%Y-%m-%d %H:%M"),
     }
     uscita = Path(args.output)

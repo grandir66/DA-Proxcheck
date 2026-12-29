@@ -386,14 +386,15 @@ def test_firewall_coerente_e_acceso_ovunque_non_e_un_rilievo():
     assert not [r for r in e.rilievi if r.livello == an.BLOCCANTE]
 
 
-def test_accendere_il_firewall_senza_lasciarsi_una_porta_e_bloccante():
-    """Anti-lockout: politica DROP e nessuna regola che ammetta 8006 o 22
-    significa chiudersi fuori dal proprio nodo."""
+def test_accendere_il_firewall_senza_lasciarsi_una_porta_si_segnala():
+    """Politica DROP e nessuna regola che ammetta 8006 o 22: Proxmox apre da
+    solo alla propria rete locale, quindi si chiude fuori chi arriva da
+    un'altra. Da valutare, non bloccante (PXM-21)."""
     inv = _cluster({"enable": 1}, [{"action": "ACCEPT", "dport": "443"}])
     inv["nodi"] = {"A": {"nodo": {"fw_options": {"enable": 1, "policy_in": "DROP"}}, "vms": {}, "lxc": {}}}
     e = an.Esito()
     an.controlla_firewall(inv, e)
-    assert [r for r in e.rilievi if r.livello == an.BLOCCANTE and "chiude fuori" in r.messaggio]
+    assert [r.livello for r in e.rilievi if "chiude fuori" in r.messaggio] == [an.ATTENZIONE]
 
 
 def test_raccolta_vecchia_senza_firewall_non_genera_niente():
@@ -929,3 +930,437 @@ def test_i_matcher_non_letti_non_sono_assenti():
         an.controlla_notifiche({"cluster": {"notif_endpoints": [], "notif_matchers": matcher}}, e)
         return " ".join(r.messaggio for r in e.rilievi)
     assert "Nessun matcher" not in testi(None) and "Nessun matcher" in testi([])
+
+
+# ── anomalie: repository, destinazioni di backup, moduli (raccolta 2.2) ─────
+
+ORA = 1798500000
+G = 86400
+
+
+def _rilievi(funzione, inv):
+    e = an.Esito()
+    funzione(inv, e)
+    return e.rilievi
+
+
+def _cerca(rilievi, testo):
+    return [r for r in rilievi if testo in r.messaggio]
+
+
+def _repo(uri, suite, comp="main", acceso=1):
+    return {"Types": ["deb"], "URIs": [uri], "Suites": [suite], "Components": [comp], "Enabled": acceso}
+
+
+BUONI = [_repo("http://deb.debian.org/debian", "trixie"), _repo("http://security.debian.org/debian-security", "trixie-security"),
+         _repo("https://enterprise.proxmox.com/debian/pve", "trixie", "pve-enterprise")]
+
+
+def _inv_repo(repos, **extra):
+    nodo = {"status": {"pveversion": "pve-manager/9.1.4/abc"}, "subscription": {"status": "active"},
+            "apt_repos": {"files": [{"path": "/etc/apt/x.sources", "repositories": repos}], "errors": [], "infos": []},
+            "giri_apt": [{"endtime": ORA - G, "status": "OK"}], **extra}
+    return {"raccolto_il": ORA, "cluster": {}, "nodi": {"A": {"nodo": nodo}}}
+
+
+def test_repository_a_posto_nessun_rilievo():
+    assert _rilievi(an.controlla_repository, _inv_repo(BUONI)) == []
+
+
+def test_repository_anomali():
+    r = _rilievi(an.controlla_repository, _inv_repo([
+        BUONI[0], BUONI[0], _repo("http://deb.debian.org/debian", "bookworm-updates"),
+        _repo("https://download.docker.com/linux/debian", "bookworm", "stable"),
+        _repo("https://enterprise.proxmox.com/debian/ceph-squid", "trixie", "enterprise")], subscription={"status": "notfound"}))
+    altra = _cerca(r, "un'altra versione")
+    assert altra[0].livello == an.BLOCCANTE and "bookworm-updates" in altra[0].messaggio and "docker" not in altra[0].messaggio
+    for testo in ("sicurezza di Debian", "Ceph attivo senza", "terze parti attivi: download.docker.com", "due volte"):
+        assert len(_cerca(r, testo)) == 1, testo
+
+
+def test_un_repository_spento_non_conta_comunque_sia_scritto():
+    for spento in (0, False, "0"):
+        assert _rilievi(an.controlla_repository, _inv_repo(BUONI + [_repo("http://deb.debian.org/debian", "bookworm", acceso=spento)])) == []
+
+
+def test_elenco_dei_pacchetti_fallito_fermo_o_mai_letto():
+    def testi(giri):
+        return [x.messaggio for x in _rilievi(an.controlla_repository, _inv_repo(BUONI, giri_apt=giri))]
+    assert "è fallito" in testi([{"endtime": ORA - 9, "status": "command failed"}, {"endtime": ORA - G, "status": "OK"}])[0]
+    assert "fermo da 12 giorni" in testi([{"endtime": ORA - 12 * G, "status": "OK"}])[0]
+    assert "30 giorni" in testi([])[0]
+    assert testi(None) == []            # non letto non è fermo
+
+
+def _inv_backup(job=None, deposito=None, presenti=None, giri=(), guest=None, **cl):
+    j = {"id": "b1", "enabled": 1, "storage": "pbs", "all": 1, "schedule": "21:00", **(job or {})}
+    d = {"storage": "pbs", "type": "pbs", "content": "backup", "shared": 1, "encryption-key": "aa", "prune-backups": "keep-daily=7", **(deposito or {})}
+    if presenti is None:
+        presenti = {"pbs": {"guest": {"100": {"ultimo": ORA - G, "quanti": 7}}, "falliti": [], "vecchi": 0, "vecchi_non_verificati": 0}}
+    return {"raccolto_il": ORA, "nodi": {"A": {"nodo": {"giri_backup": list(giri)}}},
+            "cluster": {"backup": [j], "storage_def": [d], "backup_presenti": presenti,
+                        "resources": guest or [{"type": "qemu", "vmid": 100, "name": "dc", "node": "A"}], **cl}}
+
+
+def _backup(**k):
+    return _rilievi(an.controlla_destinazioni_backup, _inv_backup(**k))
+
+
+def test_backup_a_posto_nessun_rilievo():
+    assert _backup() == []
+
+
+def test_destinazione_che_non_puo_ricevere():
+    for k, testo in (({"job": {"storage": "vecchio"}}, "non esiste più"), ({"deposito": {"disable": 1}}, "è disabilitato"),
+                     ({"deposito": {"content": "iso,images"}}, "non accetta backup"), ({"deposito": {"nodes": "B"}}, "non è disponibile su A")):
+        assert len(_cerca(_backup(**k), testo)) == 1, testo
+    assert _cerca(_backup(job={"enabled": 0, "storage": "vecchio"}), "non esiste") == []
+
+
+def test_conservazione_mancante():
+    assert _cerca(_backup(deposito={"prune-backups": None}), "conservazione")[0].livello == an.INFO
+    assert _cerca(_backup(deposito={"prune-backups": None, "type": "nfs"}), "conservazione")[0].livello == an.ATTENZIONE
+
+
+def test_esito_dei_giri_di_backup():
+    ok, ko, avvisi = ({"endtime": ORA - n * G, "status": s} for n, s in ((1, "OK"), (2, "job errors"), (3, "WARNINGS: 2")))
+    assert _backup(giri=[ok, avvisi]) == []
+    r = _cerca(_backup(giri=[ok, ko, avvisi]), "Backup falliti")
+    assert r[0].livello == an.ATTENZIONE and "1 su 3" in r[0].messaggio
+    assert _cerca(_backup(giri=[ko, avvisi]), "L'ultimo backup è fallito")[0].livello == an.BLOCCANTE
+
+
+def test_verifiche_fallite_e_mai_fatte():
+    p = {"pbs": {"guest": {"100": {"ultimo": ORA - G}}, "falliti": ["pbs:backup/vm/100/x"], "vecchi": 5, "vecchi_non_verificati": 5}}
+    r = _backup(presenti=p)
+    assert _cerca(r, "Verifica FALLITA")[0].livello == an.BLOCCANTE and _cerca(r, "mai verificati: 5 su 5")
+
+
+def test_guest_senza_un_backup_recente():
+    def con(ultimo, **job):
+        return _backup(job=job, presenti={"pbs": {"guest": {"100": {"ultimo": ultimo}} if ultimo else {}}})
+    assert _cerca(con(0), "nessun backup presente")[0].livello == an.BLOCCANTE
+    assert _cerca(con(ORA - 5 * G), "100 dc (5 giorni)")
+    assert con(ORA - 5 * G, schedule="sat 03:00") == []      # settimanale: cinque giorni vanno bene
+    assert con(0, exclude="100") == [] and con(0, all=0, vmid="101") == []
+    assert _backup(presenti={}) == []                        # deposito non letto: si tace
+
+
+def test_calendari_dei_job():
+    casi = {"21:00": 2, "*/6:00": 2, "mon..sun 22:30": 2, "daily": 2, "sat 03:00": 8, "mon..fri 21:00": 8, "monthly": 33, "*-*-01 02:00": 33}
+    assert {k: an._giorni_ammessi(k) for k in casi} == casi
+
+
+def test_host_singolo_con_i_job_spenti_o_assenti():
+    def rilievi(jobs):
+        return _rilievi(an.controlla_cluster, {"cluster": {"status": [{"type": "node", "name": "A"}], "backup": jobs}, "nodi": {}})
+    assert _cerca(rilievi([{"id": "b1", "enabled": 0}]), "Tutti i job di backup sono disabilitati")[0].livello == an.BLOCCANTE
+    assert _cerca(rilievi([]), "Nessun job di backup") and _cerca(rilievi(None), "non letti")
+    assert not _cerca(rilievi([{"id": "b1", "enabled": 1}]), "disabilitat")
+
+
+def test_kernel_in_ordine_di_numero():
+    def riavvio(gira, *installati):
+        nodo = {"status": {"current-kernel": {"release": gira}}, "kernel_boot": "\n".join(f"/boot/vmlinuz-{x}" for x in installati)}
+        e = an.Esito()
+        an.controlla_nodo("A", {"nodo": nodo}, {"cluster": {}, "nodi": {}}, e)
+        return bool(_cerca(e.rilievi, "riavvio pendente"))
+    assert riavvio("6.8.12-9-pve", "6.8.12-9-pve", "6.8.12-10-pve")
+    assert not riavvio("6.8.12-10-pve", "6.8.12-9-pve", "6.8.12-10-pve") and not riavvio("6.14.8-2-pve", "6.8.12-9-pve", "6.14.8-2-pve")
+
+
+def _moduli(kernel="6.14.8-2-pve", bloccato="", **mo):
+    base = {"virtuale": "", "dkms": "", "pacchetti": "intel-microcode 3.2 ii \n", "cpu": "vendor_id : GenuineIntel\n",
+            "zfs": "zfs-2.3.4-pve1\nzfs-kmod-2.3.4-pve1\n", "avvisi_kernel": "", "fuori_albero": ["spl", "zfs"], "dichiarati_assenti": [], "schede": {}}
+    return {"cluster": {}, "nodi": {"A": {"nodo": {"kernel_boot": f"/boot/vmlinuz-6.8.12-9-pve\n/boot/vmlinuz-{kernel}",
+                                                  "kernel_bloccato": bloccato, "moduli": {**base, **mo}}}}}
+
+
+def test_moduli_a_posto_nessun_rilievo():
+    assert _rilievi(an.controlla_moduli, _moduli()) == []
+
+
+def test_dkms_non_compilato_per_il_prossimo_kernel():
+    vecchio = "r8168/8.053.00, 6.8.12-9-pve, x86_64: installed\n"
+    r = _rilievi(an.controlla_moduli, _moduli(dkms=vecchio))
+    assert len(r) == 1 and r[0].livello == an.BLOCCANTE and "6.14.8-2-pve" in r[0].messaggio
+    assert _rilievi(an.controlla_moduli, _moduli(dkms=vecchio + "r8168/8.053.00, 6.14.8-2-pve, x86_64: installed\n")) == []
+    assert _rilievi(an.controlla_moduli, _moduli(dkms="r8168, 8.053.00, 6.14.8-2-pve, x86_64: installed\n")) == []
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(dkms="nvidia/550.1: added\n")), "nvidia/550.1 non compilato")
+    # col kernel bloccato sul vecchio il modulo c'è: resta solo l'avviso del blocco
+    r = _rilievi(an.controlla_moduli, _moduli(dkms=vecchio, bloccato="6.8.12-9-pve"))
+    assert len(r) == 1 and "bloccato sul kernel" in r[0].messaggio
+
+
+def test_microcode_zfs_e_moduli_esterni():
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(pacchetti="intel-microcode  un \n")), "intel-microcode non installato")
+    assert _rilievi(an.controlla_moduli, _moduli(pacchetti="", virtuale="kvm")) == []
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(zfs="zfs-2.3.5-pve1\nzfs-kmod-2.3.4-pve1\n")), "diverso dai comandi")
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(fuori_albero=["zfs", "r8168"])), "in uso: r8168.")
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(avvisi_kernel="[ 3.1] x: disagrees about version of symbol y")), "x: disagrees")
+
+
+def test_una_raccolta_vecchia_dice_che_cosa_non_e_stato_controllato():
+    inv = {"cluster": {}, "nodi": {"A": {"nodo": {}}}}
+    r = _rilievi(an.controlla_moduli, inv)
+    assert len(r) == 1 and r[0].livello == an.INFO and "versione precedente" in r[0].messaggio
+    assert _rilievi(an.controlla_repository, inv) == [] and _rilievi(an.controlla_destinazioni_backup, inv) == []
+
+
+def test_i_collector_interi_girano_e_raccolgono_i_campi_nuovi(tmp_path):
+    """I due collector eseguiti davvero, con un `pvesh` finto: un errore di
+    battitura in uno script-stringa non lo vede nessun altro controllo."""
+    import base64
+    import json
+    import os
+    import subprocess
+    import sys
+    backup = [{"volid": "pbs:a", "vmid": 100, "ctime": 1000, "verification": {"state": "failed"}, "notes": "segreto"},
+              {"volid": "pbs:b", "vmid": 100, "ctime": 2000}]
+    finto = tmp_path / "pvesh"
+    finto.write_text("#!/bin/sh\ncase \"$2\" in\n"
+                     "*/content) echo '%s';;\n" % json.dumps(backup) +
+                     "*/storage) echo '%s';;\n" % json.dumps([
+                         {"storage": "pbs", "content": "backup", "active": 1, "shared": 1},
+                         {"storage": "local", "content": "backup,iso", "active": 1, "shared": 0},
+                         {"storage": "giu", "content": "backup", "active": 0, "shared": 1}]) +
+                     "*/tasks) echo '[{\"id\":\"\",\"starttime\":1,\"endtime\":2,\"status\":\"job errors\",\"user\":\"root@pam\"}]';;\n"
+                     "*) echo '[]';;\nesac\n")
+    finto.chmod(0o755)
+    nodo = an.COLLECTOR_NODO.replace("__SOLO_ACCESE__", "False").replace("__PERFORMANCE__", "False").replace("__MAX_VM__", "0")
+    script = (an.COLLECTOR_CLUSTER.replace("__TUTTO_CLUSTER__", "False").replace("__VER__", "x")
+              .replace("__SRC_B64__", base64.b64encode(nodo.encode()).decode()))
+    # `status` del nodo vuoto ([]) non è un dizionario: il collector deve reggere
+    r = subprocess.run([sys.executable, "-"], input=script, capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    inv = json.loads(r.stdout)
+    assert set(inv["cluster"]["backup_presenti"]) == {"pbs"}
+    d = inv["cluster"]["backup_presenti"]["pbs"]
+    assert d["guest"] == {"100": {"ultimo": 2000, "quanti": 2}} and d["falliti"] == ["pbs:a"] and d["vecchi_non_verificati"] == 1
+    n = next(iter(inv["nodi"].values()))["nodo"]
+    assert set(n["backup_presenti"]) == {"local"} and n["giri_backup"][0]["status"] == "job errors"
+    assert "dkms" in n["moduli"] and "segreto" not in r.stdout
+
+
+# ── secondo giro di revisione (29/12/2026): PXM-20…23 ───────────────────────
+
+def _migrazione(options, **cl):
+    return _rilievi(an.controlla_migrazione,
+                    {"ingresso": "A", "cluster": {"options": options, **cl},
+                     "nodi": {"A": _nodo(corosync_conf="node { ring0_addr: 10.9.0.1 }"), "B": _nodo()}})
+
+
+def test_pxm20_la_migrazione_arriva_anche_come_oggetto():
+    for forma in ({"type": "secure", "network": "10.9.0.0/24"}, "type=secure,network=10.9.0.0/24", "secure,network=10.9.0.0/24"):
+        r = _migrazione({"migration": forma})
+        assert [x.livello for x in r if "stessa di corosync" in x.messaggio] == [an.BLOCCANTE], forma
+    for forma in ({"type": "insecure"}, "type=insecure", "insecure"):
+        assert _cerca(_migrazione({"migration": forma}), "in chiaro"), forma
+    assert _migrazione({"migration": {"type": "secure", "network": "10.77.0.0/24"}}) == []
+
+
+def test_pxm20_opzioni_non_lette_non_sono_rete_assente():
+    assert _migrazione(None) == []
+    assert _cerca(_migrazione({}), "Nessuna rete di migrazione")
+
+
+def _firewall(dc, *host, regole=(), **cl):
+    return _rilievi(an.controlla_firewall, {
+        "cluster": {"fw_options": dc, "fw_rules": list(regole), **cl},
+        "nodi": {f"n{i}": {"nodo": h, "vms": {}, "lxc": {}} for i, h in enumerate(host)}})
+
+
+SSH = {"type": "in", "action": "ACCEPT", "macro": "SSH", "enable": 1}
+
+
+def test_pxm21_sull_host_enable_assente_vale_acceso():
+    host = {"fw_options": {"digest": "x"}}
+    assert _firewall({"enable": 1}, host, host, regole=[SSH]) == []
+    # un nodo lo scrive e l'altro no: stesso stato, nessuna differenza
+    assert _firewall({"enable": 1}, host, {"fw_options": {"enable": 1}}, regole=[SSH]) == []
+    assert _cerca(_firewall({"enable": 1}, host, {"fw_options": {"enable": 0}}, regole=[SSH]), "SPENTO sull'host di n1")
+
+
+def test_pxm21_configurazione_predefinita_e_firewall_spento():
+    r = _firewall({}, {"fw_options": {}}, {"fw_options": {}})
+    assert [x.livello for x in r] == [an.ATTENZIONE] and "spento" in r[0].messaggio
+
+
+def test_pxm21_la_politica_sta_sul_cluster():
+    r = _firewall({"enable": 1, "policy_in": "ACCEPT"}, {"fw_options": {}}, {"fw_options": {}})
+    assert len(_cerca(r, "ACCEPT")) == 1 and not _cerca(r, "chiude fuori")
+
+
+def test_pxm21_come_si_lascia_aperta_la_gestione():
+    def fuori(regole=(), host=(), **cl):
+        return bool(_cerca(_firewall({"enable": 1}, {"fw_options": {}, "fw_rules": list(host)}, regole=regole, **cl), "chiude fuori"))
+    assert fuori()
+    assert not fuori([SSH]) and not fuori(host=[SSH])
+    assert fuori([{**SSH, "enable": 0}])                                     # spenta
+    assert fuori([{**SSH, "type": "out"}])                                   # in uscita
+    assert not fuori([{"type": "in", "action": "ACCEPT", "enable": 1}])       # tutto ammesso
+    assert not fuori([{"type": "in", "action": "ACCEPT", "dport": "8000:8010", "proto": "tcp"}])
+    assert not fuori([{"type": "group", "action": "gestione", "enable": 1}])  # non si sa cosa contiene: si tace
+    assert not fuori(fw_ipset=[{"name": "management"}])
+
+
+def test_pxm22_una_macchina_non_letta_non_riceve_consigli():
+    inv = {"cluster": {"not_backed_up": [{"vmid": 7}]},
+           "nodi": {"A": {"nodo": {}, "vms": {"7": {"config": None, "status": None, "lista": {"name": "db", "status": "running"}}},
+                          "lxc": {"8": {"config": None, "lista": {"name": "ct"}}}}}}
+    vm = an.costruisci_vms(inv)[0]
+    e = an.Esito()
+    an.controlla_generali(vm, inv, e)
+    an.controlla_profilo(vm, next(iter(an.PROFILI)), inv, e)
+    an.controlla_lxc("8", inv["nodi"]["A"]["lxc"]["8"], inv, e)
+    assert vm.nome == "db" and e.agibili() == []
+    testi = [r.messaggio for r in e.rilievi]
+    assert len(testi) == 3 and sum("non letta" in x for x in testi) == 2 and "Non inclusa" in " ".join(testi)
+
+
+def test_pxm22_stato_non_letto_non_e_spenta():
+    vm = an.VM(vmid="7", nome="x", nodo="A", config={"onboot": "1", "cores": "1", "agent": "1"})
+    e = an.Esito()
+    an.controlla_generali(vm, {"nodi": {}}, e)
+    assert not _cerca(e.rilievi, "Spenta")
+
+
+def test_pxm22_un_nodo_non_letto_non_e_un_nodo_diverso():
+    pieno = {"network": [{"iface": "vmbr0", "type": "bridge", "active": 1}],
+             "storage": [{"storage": "ceph", "shared": 1, "content": "images"}],
+             "subscription": {"level": "c"}, "apt_update": [{}] * 40,
+             "status": {"cpuinfo": {"cpus": 8}, "memory": {"total": 1e9}}}
+    muto = {k: None for k in pieno}
+    inv = {"cluster": {}, "nodi": {"A": {"nodo": pieno}, "B": {"nodo": muto}}}
+    assert _rilievi(an.controlla_coerenza_rete, inv) == []
+    assert _rilievi(an.controlla_coerenza_host, inv) == []
+    vuoto = {**muto, "network": [], "storage": [], "subscription": {}}
+    inv["nodi"]["B"]["nodo"] = vuoto                       # letto, e davvero vuoto: si dice
+    assert _cerca(_rilievi(an.controlla_coerenza_rete, inv), "bridge vmbr0")
+    assert _cerca(_rilievi(an.controlla_coerenza_host, inv), "ceph")
+
+
+def _ha(nodi, regole):
+    return _rilievi(an.controlla_replica_ha, {
+        "ingresso": "n0", "nodi": {"n0": {"nodo": {}}},
+        "cluster": {"ha_resources": [{"sid": "vm:1"}], "ha_rules": regole,
+                    "status": [{"type": "node", "name": f"n{i}"} for i in range(nodi)]}})
+
+
+def test_pxm22_i_nodi_si_contano_dal_cluster_e_le_regole_solo_se_lette():
+    assert _ha(3, None) == []                              # raccolto un nodo solo, regole HA assenti prima di PVE 9
+    assert _cerca(_ha(3, []), "Nessuna regola HA")
+    assert _cerca(_ha(2, None), "meno di tre nodi")
+
+
+def test_pxm22_il_rapporto_dice_che_cosa_non_si_e_letto(tmp_path):
+    inv = {"cluster": {}, "errori": ["pvesh /cluster/options non letto"], "nodi": {"A": {"nodo": {}, "errori": ["smartctl"]}}}
+    f = tmp_path / "r.md"
+    an.scrivi_rilievi_md(f, an.Esito(), inv, {}, [], {})
+    t = f.read_text(encoding="utf-8")
+    assert "## Dati non raccolti" in t and "- pvesh /cluster/options non letto" in t and "- A: smartctl" in t
+    assert "2 letture non riuscite" in t.split("## Legenda")[0]
+
+
+def _vsphere(quante, totale, **extra):
+    vm = {str(i): {"intera": {"name": f"SRV{i}", "disks": {"2000": {"backing": {"vmdk_file": "[D] a.vmdk"}, "capacity": 1024**4}}},
+                   "lista": {"name": f"SRV{i}"}} for i in range(quante)}
+    return {"host": [{"host": "h"}], "datastore": [{"name": "D", "type": "VMFS"}], "vm": vm, "vm_totali": totale, **extra}
+
+
+def test_pxm23_un_campione_non_dice_nessuna():
+    mig = _carica_migrazione()
+    c = mig.precompila(_vsphere(1, 427))["campi"]
+    assert c["vm_numero_tb.vm"] == "427"
+    assert not {"vm_numero_tb.tb", "sp_snapshot", "sp_rdm"} & set(c)
+    c = mig.precompila(_vsphere(2, 2))["campi"]
+    assert c["vm_numero_tb.tb"] == "2.0" and c["sp_rdm"] == c["sp_snapshot"] == "Nessuna"
+    # un RDM visto si dice anche dal campione, ma l'origine lo dichiara
+    d = _vsphere(1, 427)
+    d["vm"]["0"]["intera"]["disks"]["2000"]["backing"] = {"type": "PHYSICAL_RDM"}
+    p = mig.precompila(d)
+    assert p["campi"]["sp_rdm"] == "SRV0" and "1 macchine su 427" in p["origine"]["sp_rdm"]
+
+
+def test_pxm23_quello_che_non_si_e_letto_resta_una_domanda():
+    mig = _carica_migrazione()
+    for vuoto in ([], None, {"_errore": "HTTP 500"}):
+        c = mig.precompila({**_vsphere(1, 1), "host": vuoto, "datastore": vuoto})["campi"]
+        assert not {"esxi_host_numero.numero", "caratteri_speciali_vm", "feat_vsan"} & set(c), vuoto
+    c = mig.precompila({**_vsphere(1, 1), "vm_elenco_parziale": True})["campi"]
+    assert not {"vm_numero_tb.vm", "sp_rdm"} & set(c)
+
+
+def test_pxm23_una_macchina_in_errore_non_pesa_zero():
+    mig = _carica_migrazione()
+    for intera in ({"_errore": "HTTP 503"}, None):
+        d = _vsphere(1, 2)
+        d["vm"]["9"] = {"intera": intera, "lista": {"name": "ROTTA", "power_state": "POWERED_ON"}}
+        m = next(x for x in mig.macchine(d) if x["nome"] == "ROTTA")
+        assert "caso ordinario" not in mig.metodo(m)[1] and mig.classe(m)[1] == "da rilevare"
+        e = mig.an.Esito()
+        mig.controlla(m, e)
+        assert len(e.rilievi) == 1 and "non letto" in e.rilievi[0].messaggio
+        assert "sp_rdm" not in mig.precompila(d)["campi"]
+
+
+def test_pxm23_il_raccoglitore_dichiara_gli_errori(monkeypatch):
+    import importlib.util as iu
+    p = Path(__file__).resolve().parents[1] / "strumenti" / "raccogli-vcenter.py"
+    monkeypatch.setitem(sys.modules, "requests", __import__("types").SimpleNamespace(RequestException=Exception))
+    monkeypatch.setitem(sys.modules, "urllib3", __import__("types").SimpleNamespace(disable_warnings=lambda: None))
+    s = iu.spec_from_file_location("raccogli_vcenter", p)
+    m = iu.module_from_spec(s)
+    s.loader.exec_module(m)
+
+    class Finto:
+        base, chiamate = "https://x", 0
+
+        def get(self, percorso, **k):
+            if percorso.endswith("/host"):
+                return [{"host": "h1", "name": "uno"}, {"host": "h2", "name": "due"}]
+            if percorso.endswith("/vcenter/vm"):
+                return [{"vm": "1", "name": "SRV"}, {"vm": "2", "name": "vCLS-1"}] if k["hosts"] == "h1" else {"_errore": "HTTP 500"}
+            if percorso.endswith("/vm/1"):
+                return {"_errore": "HTTP 503"}
+            return {"_errore": "HTTP 403"} if percorso.endswith("/datastore") else []
+
+    d = m.raccogli(Finto(), 0, 1)
+    testo = " | ".join(d["errori"])
+    assert "datastore" in testo and "due" in testo and "SRV" in testo
+    assert d["datastore"] == [] and d["vm_elenco_parziale"] is True and d["vm_servizio"] == 1
+
+
+# ── prova su un nodo vero (29/12/2026) ──────────────────────────────────────
+
+def test_i_backup_falliti_si_contano_tutti_o_si_dice_fin_dove():
+    """La raccolta leggeva 200 giri: su un nodo con 572 in 14 giorni ne riportava 2 falliti invece di 7."""
+    assert 'giri("vzdump", 14, LIMITE_GIRI)' in an.COLLECTOR_NODO and "LIMITE_GIRI = 5000" in an.COLLECTOR_NODO
+    def con(quanti, **nodo):
+        inv = _inv_backup(giri=[{"endtime": ORA - 8 * G + n, "status": "job errors" if n == 0 else "OK"} for n in range(quanti)])
+        inv["nodi"]["A"]["nodo"].update(nodo)
+        return _cerca(_rilievi(an.controlla_destinazioni_backup, inv), "Backup falliti")[0].messaggio
+    assert "negli ultimi 14 giorni: 1 su 201" in con(201, giri_backup_limite=5000)
+    assert "negli ultimi 8 giorni" in con(200) and "elenco troncato" in con(200)      # raccolta vecchia, piena
+    assert "14 giorni: 1 su 199" in con(199)
+
+
+def _cluster_a_due(**k):
+    return {"ingresso": "A", "nodi": {"A": _nodo(corosync_conf="node { ring0_addr: 10.9.0.1 }")},
+            "cluster": {"options": {}, "status": [{"type": "cluster", "name": "c", "quorate": 1},
+                                                 {"type": "node", "name": "A", "online": 1}, {"type": "node", "name": "B", "online": 1}]}, **k}
+
+
+def test_un_nodo_solo_per_scelta_non_e_ssh_fallito():
+    r = _rilievi(an.controlla_cluster, _cluster_a_due(tutto_cluster=False))
+    assert not _cerca(r, "fallito")
+    assert _cerca(r, "un nodo solo")[0].livello == an.INFO and "B" in _cerca(r, "un nodo solo")[0].messaggio
+    assert _cerca(_rilievi(an.controlla_cluster, _cluster_a_due(tutto_cluster=True)), "ssh interno al cluster fallito")
+    assert '"tutto_cluster": TUTTO_CLUSTER' in an.COLLECTOR_CLUSTER
+
+
+def test_la_rete_di_migrazione_si_giudica_anche_da_un_nodo_solo():
+    assert _cerca(_rilievi(an.controlla_migrazione, _cluster_a_due()), "Nessuna rete di migrazione")
+    solo = _cluster_a_due()
+    solo["cluster"]["status"] = [{"type": "node", "name": "A", "online": 1}]
+    assert _rilievi(an.controlla_migrazione, solo) == []

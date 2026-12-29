@@ -80,7 +80,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSIONE_SCRIPT = "2.1"
+VERSIONE_SCRIPT = "2.2"
 WINDOWS = os.name == "nt"
 
 # Le regole citate, con il testo per esteso: `fonti_manuale.py` è generato da
@@ -164,6 +164,41 @@ def esegui_collector(script: str, timeout: int = 1800) -> str:
     return ""
 
 
+LEGGI_BACKUP = r'''
+def riassunto_backup(voci, adesso):
+    # Di un deposito con migliaia di backup servono poche cose: il piu' recente
+    # di ogni guest e l'esito delle verifiche. Le note non si portano via.
+    d = {"guest": {}, "totale": len(voci), "verificati": 0, "falliti": [], "vecchi": 0, "vecchi_non_verificati": 0}
+    for x in voci:
+        q, stato = x.get("ctime") or 0, (x.get("verification") or {}).get("state")
+        if x.get("vmid") is not None:
+            g = d["guest"].setdefault(str(x["vmid"]), {"ultimo": 0, "quanti": 0})
+            g["ultimo"] = max(g["ultimo"], q); g["quanti"] += 1
+        if stato == "ok":
+            d["verificati"] += 1
+        elif stato:
+            d["falliti"].append(x.get("volid"))
+        if q and adesso - q > 8 * 86400:
+            d["vecchi"] += 1
+            d["vecchi_non_verificati"] += 0 if stato else 1
+    d["falliti"] = d["falliti"][:50]
+    return d
+
+def leggi_backup(nodo, condivisi):
+    # I depositi condivisi li legge una volta sola il nodo d'ingresso, quelli
+    # locali ciascun nodo. Un deposito che non risponde manca dal risultato, e
+    # chi giudica non deve prenderlo per vuoto.
+    letti = {}
+    for s in (api("/nodes/%s/storage" % nodo) or []):
+        if "backup" not in str(s.get("content") or "").split(",") or not s.get("active") or bool(s.get("shared")) != condivisi:
+            continue
+        prog("backup presenti su %s" % s["storage"])
+        v = api("/nodes/%s/storage/%s/content" % (nodo, s["storage"]), "--content backup", 120)
+        if v is not None:
+            letti[s["storage"]] = riassunto_backup(v, time.time())
+    return letti
+'''
+
 # ────────────────────────────── collector: nodo ──────────────────────────────
 # Eseguito su OGNI nodo (quello d'ingresso direttamente, gli altri via ssh
 # interno al cluster). Solo lettura; ogni voce protetta: un comando assente
@@ -225,6 +260,7 @@ def api(path, extra="", timeout=25, facoltativo=False):
     except Exception:
         out["errori"].append("json non valido da " + path); return None
 
+__LEGGI_BACKUP__
 N = run("hostname").strip()
 nodo = out["nodo"]; nodo["hostname"] = N
 prog("stato, rete, storage, dischi")
@@ -237,6 +273,16 @@ nodo["storage"] = api("/nodes/%s/storage" % N)
 nodo["subscription"] = api("/nodes/%s/subscription" % N)
 nodo["apt_update"] = api("/nodes/%s/apt/update" % N)
 nodo["apt_repos"] = api("/nodes/%s/apt/repositories" % N)
+# Che fine hanno fatto gli ultimi giri: l'elenco dei pacchetti e i backup. Uno
+# che fallisce ogni notte non lascia altre tracce nella configurazione.
+def giri(tipo, giorni, quanti):
+    t = api("/nodes/%s/tasks" % N, "--typefilter %s --since %d --limit %d" % (tipo, int(time.time()) - giorni * 86400, quanti))
+    return None if t is None else [{k: x.get(k) for k in ("id", "starttime", "endtime", "status")} for x in t]
+nodo["giri_apt"] = giri("aptupdate", 30, 10)
+# Un nodo vero ne ha 572 in 14 giorni: con 200 si perdevano 5 falliti su 7.
+LIMITE_GIRI = 5000
+nodo["giri_backup"] = giri("vzdump", 14, LIMITE_GIRI)
+nodo["giri_backup_limite"] = LIMITE_GIRI
 nodo["services"] = api("/nodes/%s/services" % N)
 nodo["certificati"] = api("/nodes/%s/certificates/info" % N)
 for ce in (nodo["certificati"] or []):
@@ -275,11 +321,41 @@ for mc in run("ls /sys/devices/system/edac/mc/ 2>/dev/null").split():
         nodo["edac"][mc] = {"ce": run("cat /sys/devices/system/edac/mc/%s/ce_count" % mc).strip(),
                             "ue": run("cat /sys/devices/system/edac/mc/%s/ue_count" % mc).strip()}
 nodo["kernel_boot"] = run("ls -1 /boot/vmlinuz-* 2>/dev/null")
+nodo["kernel_bloccato"] = run("cat /etc/kernel/proxmox-boot-pin 2>/dev/null").strip()
+prog("moduli del kernel e driver")
+nodo["moduli"] = mo = {}
+mo["virtuale"] = run("systemd-detect-virt 2>/dev/null").strip()     # vuoto = macchina fisica
+mo["dkms"] = run("dkms status 2>/dev/null")
+mo["pacchetti"] = run("dpkg-query -W -f='${Package} ${Version} ${db:Status-Abbrev}\\n' intel-microcode amd64-microcode 2>/dev/null; true")
+mo["cpu"] = run("grep -m1 vendor_id /proc/cpuinfo; grep -m1 microcode /proc/cpuinfo; true")
+mo["zfs"] = run("zfs version 2>/dev/null")
+mo["avvisi_kernel"] = run("dmesg 2>/dev/null | grep -iE 'disagrees about version|exec format error|firmware.*(failed|error)' | tail -n 20")
+caricati, fuori = set(), []
+for riga in run("cat /proc/modules").splitlines():
+    f = riga.split()
+    caricati.add(f[0])
+    if re.search(r"\([A-Z]*O[A-Z]*\)$", riga):
+        fuori.append(f[0])
+mo["fuori_albero"] = sorted(fuori)
+interni = set(os.path.basename(x)[:-3].replace("-", "_")
+              for x in run("cat /lib/modules/$(uname -r)/modules.builtin 2>/dev/null").split())
+mo["dichiarati_assenti"] = []
+for riga in (run("cat /etc/modules /etc/modules-load.d/*.conf 2>/dev/null; true").splitlines() if caricati else []):
+    nome = (riga.split("#")[0].split() or [""])[0].replace("-", "_")
+    if nome and not nome.startswith(";") and nome not in caricati and nome not in interni and nome not in mo["dichiarati_assenti"]:
+        mo["dichiarati_assenti"].append(nome)
+mo["schede"] = {}
+for dev in sorted(glob.glob("/sys/class/net/*/device/driver")):
+    sk = dev.split("/")[4]
+    et = run("ethtool -i %s 2>/dev/null" % sk)
+    fw = re.search(r"firmware-version: *(.*)", et)
+    mo["schede"][sk] = {"driver": os.path.basename(os.path.realpath(dev)), "firmware": fw.group(1).strip() if fw else ""}
 nodo["pve_firewall"] = run("pve-firewall status")
 nodo["multipath"] = run("multipath -ll 2>/dev/null")
 nodo["pvecm_status"] = run("pvecm status 2>/dev/null")
 nodo["corosync_conf"] = run("cat /etc/pve/corosync.conf 2>/dev/null")
 nodo["corosync_cfgtool"] = run("corosync-cfgtool -s 2>/dev/null")
+nodo["backup_presenti"] = leggi_backup(N, False)
 nodo["smart"] = {}
 for d in (nodo["disks"] or []):
     dev = d.get("devpath", "")
@@ -351,15 +427,15 @@ for ct in (api("/nodes/%s/lxc" % N) or []):
                         "status": api("/nodes/%s/lxc/%s/status/current" % (N, ctid))}
 
 print(json.dumps(out))
-'''
+'''.replace("__LEGGI_BACKUP__", LEGGI_BACKUP)
 
 # ────────────────────────────── collector: cluster (orchestratore sul nodo d'ingresso) ──────────────────────────────
 
 COLLECTOR_CLUSTER = r'''
-import json, subprocess, sys, base64, re
+import json, subprocess, sys, base64, re, time
 TUTTO_CLUSTER = __TUTTO_CLUSTER__
 SRC = base64.b64decode("__SRC_B64__").decode()
-out = {"versione": "__VER__", "ingresso": None, "cluster": {}, "nodi": {}, "errori": []}
+out = {"versione": "__VER__", "ingresso": None, "cluster": {}, "nodi": {}, "errori": [], "tutto_cluster": TUTTO_CLUSTER}
 
 def prog(msg):
     sys.stderr.write("  [cluster] " + msg + "\n"); sys.stderr.flush()
@@ -395,6 +471,7 @@ def api(path, extra="", timeout=25, facoltativo=False):
     except Exception:
         out["errori"].append("json non valido da " + path); return None
 
+__LEGGI_BACKUP__
 def raccogli_nodo(argv, etichetta):
     try:
         r = subprocess.run(argv, input=SRC, stdout=subprocess.PIPE, text=True, timeout=1500)
@@ -423,6 +500,8 @@ cl["sdn_zones"] = api("/cluster/sdn/zones")
 cl["fw_options"] = api("/cluster/firewall/options")
 cl["fw_rules"] = api("/cluster/firewall/rules")
 cl["fw_groups"] = api("/cluster/firewall/groups")
+# L'insieme `management` apre 8006 e 22 verso i nodi senza una regola scritta.
+cl["fw_ipset"] = api("/cluster/firewall/ipset")
 # Le DEFINIZIONI degli storage: la vista per nodo dice cosa e' attivo, questa
 # dice com'e' dichiarato (nodes=, shared, prune).
 cl["storage_def"] = api("/storage")
@@ -431,6 +510,7 @@ cl["storage_def"] = api("/storage")
 cl["notif_endpoints"] = api("/cluster/notifications/endpoints")
 cl["notif_matchers"] = api("/cluster/notifications/matchers")
 cl["ceph"] = api("/cluster/ceph/status", "", 15, True)
+cl["backup_presenti"] = leggi_backup(N, True)
 
 d = raccogli_nodo([sys.executable, "-"], N)
 if d:
@@ -451,7 +531,7 @@ if TUTTO_CLUSTER and cl["status"]:
             out["errori"].append("nodo %s OFFLINE: non raccolto" % n.get("name"))
 
 print(json.dumps(out))
-'''
+'''.replace("__LEGGI_BACKUP__", LEGGI_BACKUP)
 
 
 def raccogli(solo_accese: bool, performance: bool, tutto_cluster: bool, max_vm: int = 0) -> dict:
@@ -885,6 +965,7 @@ class VM:
     agent: dict = field(default_factory=dict)
     rrd: list = field(default_factory=list)
     lista: dict = field(default_factory=dict)
+    letta: bool = True      # False: la configurazione non si è letta, e non si giudica
 
     @property
     def running(self):
@@ -896,7 +977,8 @@ def costruisci_vms(inv: dict) -> list:
     for nome_nodo, blocco in (inv.get("nodi") or {}).items():
         for vmid, d in (blocco.get("vms") or {}).items():
             cfg = normalizza_config(d.get("config"))
-            vms.append(VM(vmid=vmid, nome=cfg.get("name", f"vmid-{vmid}"), nodo=nome_nodo, config=cfg,
+            nome = cfg.get("name") or (d.get("lista") or {}).get("name") or f"vmid-{vmid}"
+            vms.append(VM(vmid=vmid, nome=nome, nodo=nome_nodo, config=cfg, letta=bool(cfg),
                           status=d.get("status") or {}, snapshot=d.get("snapshot") or [],
                           pending=d.get("pending") or [], agent=d.get("agent") or {},
                           rrd=d.get("rrd") or [], lista=d.get("lista") or {}))
@@ -907,11 +989,42 @@ def nodo_ingresso(inv: dict) -> dict:
     return ((inv.get("nodi") or {}).get(inv.get("ingresso")) or {}).get("nodo") or {}
 
 
+def _acceso(valore) -> bool:
+    """Un sì/no come lo scrive Proxmox: 1, "1", true. L'API cambia forma da una
+    versione all'altra, e un `is not False` prende lo 0 per acceso."""
+    return str(valore).lower() not in ("0", "false", "none", "")
+
+
 def in_cluster(inv: dict) -> bool:
     return any(x.get("type") == "cluster" for x in (inv.get("cluster", {}).get("status") or []))
 
 
 # ────────────────────────────── controlli: cluster e corosync ──────────────────────────────
+
+def controlla_job_backup(inv: dict, A: str, esito: Esito):
+    """I job, che ci sia un cluster o un host solo: il backup serve a tutti e due."""
+    cl = inv.get("cluster", {})
+    jobs = cl.get("backup") or []
+    if cl.get("backup") is None:
+        esito.add(ATTENZIONE, A, "Job di backup non letti: la verifica non può dire se ci sono. "
+                  "Guardare a mano e rifare la raccolta.", "manuale §12.1")
+    elif not jobs:
+        esito.add(BLOCCANTE, A, "Nessun job di backup configurato nel cluster.", "manuale §12.1")
+    for j in jobs:
+        if not _acceso(j.get("enabled", 1)):
+            esito.add(ATTENZIONE, A, f"Job di backup {j.get('id')} disabilitato.", "manuale §12.1")
+        if not (j.get("fleecing") or {}).get("enabled"):
+            esito.add(INFO, A, f"Job {j.get('id')} senza fleecing: durante il backup le scritture dei guest aspettano il target.", "manuale §12.6")
+        if (j.get("prune-backups") or {}).get("keep-all"):
+            esito.add(INFO, A, f"Job {j.get('id')}: keep-all, nessuna retention.", "manuale §12.7")
+    nbu = cl.get("not_backed_up") or []
+    if nbu:
+        esito.add(ATTENZIONE, A, f"{len(nbu)} guest senza alcun job di backup: " +
+                  ", ".join(f"{x.get('vmid')} {x.get('name', '')}".strip() for x in nbu[:12]) + (" …" if len(nbu) > 12 else "") + ".", "manuale §12.1")
+    if jobs and not any(_acceso(j.get("enabled", 1)) for j in jobs):
+        # Proxmox conta come coperti anche i guest dei job spenti: senza questa
+        # riga un impianto fermo da mesi risulta «tutti i guest hanno un job».
+        esito.add(BLOCCANTE, A, "Tutti i job di backup sono disabilitati: nessun guest viene salvato.", "manuale §12.1")
 
 def controlla_cluster(inv: dict, esito: Esito):
     cl = inv.get("cluster", {})
@@ -920,6 +1033,7 @@ def controlla_cluster(inv: dict, esito: Esito):
     nodi = [x for x in stato if x.get("type") == "node"]
     if not testa:
         esito.add(INFO, "Cluster", "Nodo non in cluster (host singolo): controlli di quorum e corosync saltati.")
+        controlla_job_backup(inv, "Backup — job", esito)
         return
     A = f"Cluster {testa.get('name')}"
     F = "manuale §3"
@@ -930,7 +1044,10 @@ def controlla_cluster(inv: dict, esito: Esito):
         esito.add(BLOCCANTE, A, f"Nodi offline: {', '.join(offline)}.", F)
     raccolti = set((inv.get("nodi") or {}).keys())
     mancanti = [n["name"] for n in nodi if n.get("online") and n["name"] not in raccolti]
-    if mancanti:
+    if mancanti and inv.get("tutto_cluster") is False:
+        esito.add(INFO, A, f"Raccolta da un nodo solo, come richiesto. Nodi non letti: {', '.join(mancanti)}. "
+                           "I confronti fra i nodi non sono stati fatti.")
+    elif mancanti:
         esito.add(ATTENZIONE, A, f"Nodi online ma non raccolti (ssh interno al cluster fallito): {', '.join(mancanti)}. "
                   "Verificare la fiducia SSH fra i nodi (pvecm updatecerts).", "manuale §3.7")
 
@@ -1000,23 +1117,7 @@ def controlla_cluster(inv: dict, esito: Esito):
         if r.get("type") == "service" and str(r.get("state", "")).startswith("error"):
             esito.add(BLOCCANTE, A, f"Risorsa HA {r.get('sid')} in stato {r.get('state')}.", "manuale §7.4")
 
-    jobs = cl.get("backup") or []
-    if cl.get("backup") is None:
-        esito.add(ATTENZIONE, A, "Job di backup non letti: la verifica non può dire se ci sono. "
-                  "Guardare a mano e rifare la raccolta.", "manuale §12.1")
-    elif not jobs:
-        esito.add(BLOCCANTE, A, "Nessun job di backup configurato nel cluster.", "manuale §12.1")
-    for j in jobs:
-        if not j.get("enabled", 1):
-            esito.add(ATTENZIONE, A, f"Job di backup {j.get('id')} disabilitato.", "manuale §12.1")
-        if not (j.get("fleecing") or {}).get("enabled"):
-            esito.add(INFO, A, f"Job {j.get('id')} senza fleecing: durante il backup le scritture dei guest aspettano il target.", "manuale §12.6")
-        if (j.get("prune-backups") or {}).get("keep-all"):
-            esito.add(INFO, A, f"Job {j.get('id')}: keep-all, nessuna retention.", "manuale §12.7")
-    nbu = cl.get("not_backed_up") or []
-    if nbu:
-        esito.add(ATTENZIONE, A, f"{len(nbu)} guest senza alcun job di backup: " +
-                  ", ".join(f"{x.get('vmid')} {x.get('name', '')}".strip() for x in nbu[:12]) + (" …" if len(nbu) > 12 else "") + ".", "manuale §12.1")
+    controlla_job_backup(inv, A, esito)
     for r in (cl.get("replication") or []):
         if r.get("error"):
             esito.add(BLOCCANTE, A, f"Replica {r.get('id')}: errore — {str(r.get('error'))[:120]}", "manuale §4.5")
@@ -1027,6 +1128,16 @@ def controlla_cluster(inv: dict, esito: Esito):
 
 
 # ────────────────────────────── controlli: nodo ──────────────────────────────
+
+def ordine_kernel(versione: str) -> tuple:
+    """6.8.12-10 viene DOPO 6.8.12-9: come testo sarebbe il contrario, e il
+    riavvio pendente spariva proprio alla decima revisione."""
+    return tuple(int(x) for x in re.findall(r"\d+", versione))
+
+
+def kernel_installati(nodo: dict) -> list:
+    return sorted(re.findall(r"vmlinuz-(\S+)", nodo.get("kernel_boot") or ""), key=ordine_kernel)
+
 
 SERVIZI_CORE = ("pve-cluster", "pvedaemon", "pveproxy", "pvestatd")
 
@@ -1064,7 +1175,7 @@ def controlla_nodo(nome: str, blocco: dict, inv: dict, esito: Esito):
         imp = [u["Package"] for u in upd if re.match(r"(pve-manager|proxmox-kernel|pve-kernel|qemu-server|pve-qemu-kvm|corosync|zfs)", u.get("Package", ""))]
         esito.add(ATTENZIONE, A, f"{len(upd)} aggiornamenti disponibili non installati" + (f" (tra cui {', '.join(imp[:5])})" if imp else "") + ".", "manuale §19.1")
     running = ((st.get("current-kernel") or {}).get("release") or "")
-    ker = sorted(re.findall(r"vmlinuz-(\S+)", nodo.get("kernel_boot") or ""))
+    ker = kernel_installati(nodo)
     if running and ker and running in ker and ker[-1] != running:
         esito.add(ATTENZIONE, A, f"Kernel installato più recente ({ker[-1]}) di quello in esecuzione ({running}): riavvio pendente.", "manuale §19.1")
     srv = {s.get("name"): s for s in (nodo.get("services") or [])}
@@ -1284,6 +1395,14 @@ def controlla_generali(vm: VM, inv: dict, esito: Esito):
     cfg, st = vm.config, vm.status or {}
     A = ambito_vm(vm, inv)
     G = "manuale"
+    nbu = {str(x.get("vmid")) for x in (inv.get("cluster", {}).get("not_backed_up") or [])}
+    if vm.vmid in nbu:
+        esito.add(ATTENZIONE, A, "Non inclusa in nessun job di backup.", "manuale §12.1")
+    if not vm.letta:
+        # Su una configurazione vuota ogni valore predefinito sembra una scelta
+        # sbagliata, e il rapporto porterebbe comandi `qm set` pronti (PXM-22).
+        esito.add(INFO, A, "Configurazione non letta: i controlli su questa macchina sono stati saltati.")
+        return
     host_cpu = (((inv.get("nodi") or {}).get(vm.nodo) or {}).get("nodo") or {}).get("status", {}).get("cpuinfo") or {}
     # Il tetto per VM sono le CPU logiche del nodo (i thread), non i core:
     # oltre, Proxmox non la avvia (`MAX <n> vcpus allowed per VM on this node`,
@@ -1430,15 +1549,12 @@ def controlla_generali(vm: VM, inv: dict, esito: Esito):
             stt = it.get("statistics") or {} if isinstance(it, dict) else {}
             if stt.get("rx-errs") or stt.get("tx-errs"):
                 esito.add(INFO, A, f"{it.get('name')} nel guest: errori rx/tx {stt.get('rx-errs', 0)}/{stt.get('tx-errs', 0)}.", "guest agent")
-    elif cfg.get("onboot") == "1":
+    elif cfg.get("onboot") == "1" and e_spenta(vm):
         esito.add(INFO, A, "Spenta ma con onboot=1: ripartirà al prossimo riavvio del nodo.", f"{G} §8.6")
-    nbu = {str(x.get("vmid")) for x in (inv.get("cluster", {}).get("not_backed_up") or [])}
-    if vm.vmid in nbu:
-        esito.add(ATTENZIONE, A, "Non inclusa in nessun job di backup.", "manuale §12.1")
 
 
 def controlla_profilo(vm: VM, pid: str, inv: dict, esito: Esito):
-    if pid == NON_CLASSIFICATA or pid not in PROFILI:
+    if pid == NON_CLASSIFICATA or pid not in PROFILI or not vm.letta:
         return
     p, cfg = PROFILI[pid], vm.config
     A = ambito_vm(vm, inv) + f" — profilo {p['nome']}"
@@ -1494,7 +1610,11 @@ def controlla_profilo(vm: VM, pid: str, inv: dict, esito: Esito):
 
 def controlla_lxc(ctid: str, d: dict, inv: dict, esito: Esito):
     cfg = normalizza_config(d.get("config"))
-    A = f"CT {ctid} ({cfg.get('hostname', '')})" + (f" @{d.get('nodo')}" if len(inv.get('nodi') or {}) > 1 else "")
+    nome = cfg.get("hostname") or (d.get("lista") or {}).get("name") or ""
+    A = f"CT {ctid} ({nome})" + (f" @{d.get('nodo')}" if len(inv.get('nodi') or {}) > 1 else "")
+    if not cfg:
+        esito.add(INFO, A, "Configurazione non letta: i controlli su questo container sono stati saltati.")
+        return
     if cfg.get("unprivileged", "0") != "1":
         esito.add(ATTENZIONE, A, "Container privilegiato: un'evasione compromette l'host. Preferire unprivileged.", "manuale §10.2")
     if cfg.get("protection", "0") != "1" and cfg.get("onboot") == "1":
@@ -1663,6 +1783,7 @@ def controlla_coerenza_rete(inv: dict, esito: Esito):
     if len(nodi) < 2:
         return
     A = "Coerenza — rete"
+    letti = {n for n, b in nodi.items() if (b.get("nodo") or {}).get("network") is not None}
     reti = {n: reti_di(b) for n, b in nodi.items()}
     mtus = {n: mtu_di(b) for n, b in nodi.items()}
 
@@ -1688,7 +1809,7 @@ def controlla_coerenza_rete(inv: dict, esito: Esito):
                 if voce.get("type") == genere:
                     presenza.setdefault(nome, []).append(nodo)
         for nome, dove in sorted(presenza.items()):
-            mancano = sorted(set(nodi) - set(dove))
+            mancano = sorted(letti - set(dove))
             if mancano:
                 esito.add(ATTENZIONE, A, f"{etichetta} {nome} esiste su {', '.join(sorted(dove))} ma non su {', '.join(mancano)}.",
                           "manuale §2.6")
@@ -1855,12 +1976,17 @@ def controlla_migrazione(inv: dict, esito: Esito):
     c'è niente di rotto da guardare finché non si migra una macchina grossa e il
     cluster perde il quorum.
     """
-    nodi = inv.get("nodi") or {}
-    if len(nodi) < 2:
+    # Le opzioni sono del cluster: per giudicarle basta aver letto un nodo.
+    nel_cluster = [x for x in ((inv.get("cluster") or {}).get("status") or []) if x.get("type") == "node"]
+    if max(len(inv.get("nodi") or {}), len(nel_cluster)) < 2:
         return
     A = "Cluster — migrazione"
-    opzioni = (inv.get("cluster") or {}).get("options") or {}
-    dichiarata = str(opzioni.get("migration") or "")
+    opzioni = (inv.get("cluster") or {}).get("options")
+    if opzioni is None:
+        return      # non lette: «nessuna rete dichiarata» sarebbe inventato
+    # L'API la restituisce come oggetto, il file di configurazione come testo.
+    grezza = opzioni.get("migration") or ""
+    dichiarata = ",".join(f"{k}={v}" for k, v in grezza.items()) if isinstance(grezza, dict) else str(grezza)
     servizio = reti_di_servizio(inv)
 
     if not dichiarata:
@@ -1877,7 +2003,7 @@ def controlla_migrazione(inv: dict, esito: Esito):
         if a_che_serve:
             liv = BLOCCANTE if a_che_serve == "corosync" else ATTENZIONE
             esito.add(liv, A, f"La rete di migrazione ({m.group(1)}) è la stessa di {a_che_serve}.", "manuale §1.3, §3.3")
-    if "type=insecure" in dichiarata and not m:
+    if "insecure" in dichiarata.replace("type=", "").split(",") and not m:
         esito.add(BLOCCANTE, A, "Migrazione «insecure» senza una rete dedicata dichiarata: i dati viaggiano in chiaro sulla rete comune.",
                   "manuale §1.3")
 
@@ -1904,7 +2030,10 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
         esito.add(ATTENZIONE, A, f"Kernel in esecuzione diverso fra i nodi — {_elenca(per)}. "
                                  f"Un nodo non è stato riavviato dopo l'aggiornamento.", "manuale §19.3")
 
-    conti = _valori_per_nodo(inv, lambda n, b: len((b.get("nodo") or {}).get("apt_update") or []))
+    def pendenti(_n, b):
+        v = (b.get("nodo") or {}).get("apt_update")
+        return None if v is None else len(v)
+    conti = _valori_per_nodo(inv, pendenti)
     numeri = [int(x) for x in conti]
     if numeri and max(numeri) - min(numeri) > 20:
         esito.add(ATTENZIONE, A, f"Aggiornamenti pendenti molto diversi fra i nodi — {_elenca(conti)}.", "manuale §19.1")
@@ -1913,7 +2042,7 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
         righe = []
         for f in ((b.get("nodo") or {}).get("apt_repos") or {}).get("files") or []:
             for r in f.get("repositories") or []:
-                if r.get("Enabled") is not False:
+                if _acceso(r.get("Enabled", True)):
                     righe += [f"{u} {' '.join(r.get('Suites') or [])}" for u in (r.get("URIs") or [])]
         return " | ".join(sorted(set(righe))) or None
     per = _valori_per_nodo(inv, repo_attivi)
@@ -1921,7 +2050,10 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
         esito.add(BLOCCANTE, A, f"Repository configurati diversi fra i nodi: {len(per)} combinazioni. "
                                 f"Gli aggiornamenti non porteranno gli stessi pacchetti.", "manuale §1.6")
 
-    per = _valori_per_nodo(inv, lambda n, b: ((b.get("nodo") or {}).get("subscription") or {}).get("level") or "nessuna")
+    def livello(_n, b):
+        v = (b.get("nodo") or {}).get("subscription")
+        return None if v is None else v.get("level") or "nessuna"
+    per = _valori_per_nodo(inv, livello)
     if len(per) > 1:
         esito.add(ATTENZIONE, A, f"Livello di subscription diverso fra i nodi — {_elenca(per)}.", "manuale §1.6")
 
@@ -1934,7 +2066,9 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
                   "manuale §2.5")
 
     def risorse(_n, b):
-        st = (b.get("nodo") or {}).get("status") or {}
+        st = (b.get("nodo") or {}).get("status")
+        if not st:
+            return None
         return f"{(st.get('cpuinfo') or {}).get('cpus')} vCPU, {round(((st.get('memory') or {}).get('total') or 0) / 1e9)} GB"
     per = _valori_per_nodo(inv, risorse)
     if len(per) > 1:
@@ -1947,7 +2081,7 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
         for s in ((b.get("nodo") or {}).get("storage") or []):
             per_storage.setdefault(s.get("storage"), {})[nome] = s
     for nome, dove in sorted(per_storage.items()):
-        mancano = sorted(set(nodi) - set(dove))
+        mancano = sorted({n for n, b in nodi.items() if (b.get("nodo") or {}).get("storage") is not None} - set(dove))
         if mancano:
             liv = BLOCCANTE if any(s.get("shared") for s in dove.values()) else ATTENZIONE
             esito.add(liv, "Coerenza — storage", f"Lo storage «{nome}» non c'è su {', '.join(mancano)} "
@@ -2063,7 +2197,6 @@ def controlla_replica_ha(inv: dict, esito: Esito):
     cl = inv.get("cluster") or {}
     repliche = cl.get("replication") or []
     risorse = cl.get("ha_resources") or []
-    regole = cl.get("ha_rules") or []
     stato = cl.get("ha_status") or []
     A = "Cluster — replica e HA"
     if not repliche and not risorse:
@@ -2076,7 +2209,7 @@ def controlla_replica_ha(inv: dict, esito: Esito):
         esito.add(ATTENZIONE, A, f"{len(soli)} guest replicati ma non in HA ({', '.join(soli)}): la copia c'è, "
                                  f"ma in caso di guasto non la accende nessuno.", "manuale §4.5, §7.1")
 
-    if risorse and not regole:
+    if risorse and cl.get("ha_rules") == []:      # None: non lette, o PVE prima della 9
         esito.add(ATTENZIONE, A, "Nessuna regola HA definita: una risorsa può ripartire su un nodo dove la sua replica non arriva.",
                   "manuale §7.5")
 
@@ -2116,7 +2249,9 @@ def controlla_replica_ha(inv: dict, esito: Esito):
                                         f"sincronizzazione risaliva a {ore:.0f} ore prima, contro una cadenza "
                                         f"di {atteso // 60} minuti.", "manuale §4.5")
 
-    if risorse and len(inv.get("nodi") or {}) < 3:
+    # I nodi del cluster, non quelli raccolti: con `--solo-questo-nodo` se ne raccoglie uno.
+    nel_cluster = sum(1 for x in cl.get("status") or [] if x.get("type") == "node") or len(inv.get("nodi") or {})
+    if risorse and nel_cluster < 3:
         qd = "qdevice" in (nodo_ingresso(inv).get("corosync_conf") or "").lower()
         if not qd:
             esito.add(BLOCCANTE, A, "HA attivo con meno di tre nodi e senza QDevice: al primo guasto non c'è quorum "
@@ -2151,17 +2286,19 @@ def controlla_firewall(inv: dict, esito: Esito):
     acceso_dc = dc_noto and str(opz_cl.get("enable", "")) == "1"
     regole_cl = cl.get("fw_rules") or []
 
-    spenti = []
-    for nome, b in nodi.items():
-        opz = (b.get("nodo") or {}).get("fw_options")
-        if isinstance(opz, dict) and str(opz.get("enable", "")) != "1":
-            spenti.append(nome)
+    # Sull'host `enable` assente vale ACCESO: Proxmox lo scrive solo quando
+    # qualcuno lo tocca (`pve-firewall`, host.fw, predefinito 1). Al datacenter
+    # è il contrario: assente vale spento (PXM-21).
+    def host_acceso(opz) -> bool:
+        return _acceso(opz.get("enable", 1))
+    spenti = [n for n, o in per_nodo.items() if isinstance(o, dict) and not host_acceso(o)]
+    acceso_a_mano = [n for n, o in per_nodo.items() if isinstance(o, dict) and str(o.get("enable", "")) == "1"]
 
     # Firewall spento dappertutto: è la sesta delle sette misure del manuale.
     # Attenzione e non bloccante — un nodo dietro un perimetro può legittimamente
     # non usarlo, ma la scelta va vista, non subita.
     noti = [n for n, o in per_nodo.items() if isinstance(o, dict)]
-    if noti and len(spenti) == len(noti) and not acceso_dc:
+    if noti and not acceso_dc and (len(spenti) == len(noti) or (dc_noto and not acceso_a_mano)):
         dove = "su questo host" if len(noti) == 1 else f"su tutti i {len(noti)} nodi"
         esito.add(ATTENZIONE, A, f"Firewall di Proxmox spento {dove}"
                                  + ("" if dc_noto else " (l'interruttore del datacenter non è leggibile su questa versione)")
@@ -2175,17 +2312,45 @@ def controlla_firewall(inv: dict, esito: Esito):
         esito.add(BLOCCANTE, A,
                   f"{len(regole_cl)} regole definite a livello di cluster e nessun host che le applica: "
                   f"esistono sulla carta e non in esercizio.", "manuale §15.3, §15.5")
-    if dc_noto and not acceso_dc and any(str(((b.get('nodo') or {}).get('fw_options') or {}).get('enable', '')) == '1'
-                                         for b in nodi.values()):
+    if dc_noto and not acceso_dc and acceso_a_mano:
         esito.add(BLOCCANTE, A, "Firewall acceso su un host ma spento al datacenter: l'interruttore generale vince.",
                   "manuale §15.3")
 
     # FW-04: lo stesso interruttore deve stare nella stessa posizione ovunque.
-    per = _valori_per_nodo(inv, lambda n, b: ("acceso" if str(((b.get("nodo") or {}).get("fw_options") or {}).get("enable", "")) == "1"
-                                              else "spento") if isinstance((b.get("nodo") or {}).get("fw_options"), dict) else None)
+    per = _valori_per_nodo(inv, lambda n, b: ("acceso" if host_acceso(per_nodo[n]) else "spento")
+                           if isinstance(per_nodo[n], dict) else None)
     if len(per) > 1:
         esito.add(BLOCCANTE, "Coerenza — firewall", f"Firewall dell'host in stati diversi fra i nodi — {_elenca(per)}.",
                   "manuale §15.3")
+
+    # La politica in ingresso è una sola e sta sul cluster: host.fw non ce l'ha.
+    politica = str((opz_cl or {}).get("policy_in") or "DROP").upper() if dc_noto else ""
+    if acceso_dc and politica not in ("DROP", "REJECT"):
+        esito.add(ATTENZIONE, A, f"Politica in ingresso «{politica}» con il firewall acceso: passa tutto quello che "
+                                 f"una regola non vieta.", "manuale §15.2")
+    gestione = any(x.get("name") == "management" for x in cl.get("fw_ipset") or [])
+
+    def ammette(r) -> bool:
+        """Una regola accesa che lascia entrare da 8006 o da SSH. Un gruppo
+        potrebbe: non si sa cosa contiene, e nel dubbio si tace."""
+        if not _acceso(r.get("enable", 1)):
+            return False
+        if r.get("type") == "group":
+            return True
+        if str(r.get("action", "")).upper() != "ACCEPT" or r.get("type", "in") != "in":
+            return False
+        if r.get("macro"):
+            return str(r["macro"]).upper() == "SSH"
+        porte = str(r.get("dport") or "")
+        if not porte:
+            return str(r.get("proto") or "tcp").lower() == "tcp"
+        for p in porte.split(","):
+            da, _, a = p.strip().partition(":")
+            if p.strip().lower() == "ssh":
+                return True
+            if da.isdigit() and any(int(da) <= x <= int(a if a.isdigit() else da) for x in (22, 8006)):
+                return True
+        return False
 
     for nome, b in nodi.items():
         n = b.get("nodo") or {}
@@ -2194,19 +2359,15 @@ def controlla_firewall(inv: dict, esito: Esito):
             esito.add(ATTENZIONE, f"Rete — nodo {nome}" if len(nodi) > 1 else "Rete del nodo",
                       "Il firewall ha modifiche in attesa di essere applicate (`pending changes`).", "manuale §15.4")
         opz = n.get("fw_options")
-        if not isinstance(opz, dict) or str(opz.get("enable", "")) != "1":
+        if not acceso_dc or not isinstance(opz, dict) or not host_acceso(opz) or politica not in ("DROP", "REJECT"):
             continue
-        if str(opz.get("policy_in", "DROP")).upper() not in ("DROP", "REJECT"):
-            esito.add(ATTENZIONE, A, f"Nodo {nome}: politica in ingresso «{opz.get('policy_in')}» con il firewall acceso.",
-                      "manuale §15.2")
-        # FW-06: prima di chiudere, controllare che resti aperta la porta da cui si entra.
-        porte = set()
-        for r in list(regole_cl) + list(n.get("fw_rules") or []):
-            if str(r.get("action", "")).upper() == "ACCEPT":
-                porte |= {p.strip() for p in str(r.get("dport") or "").replace(":", ",").split(",") if p.strip()}
-        if not ({"8006", "22"} & porte) and str(opz.get("policy_in", "DROP")).upper() == "DROP":
-            esito.add(BLOCCANTE, A, f"Nodo {nome}: firewall acceso, politica DROP e nessuna regola che ammetta "
-                                    f"8006 o 22. Accendendolo ci si chiude fuori.", "manuale §15.4")
+        # FW-06: la porta da cui si entra. Senza niente di scritto Proxmox apre
+        # 8006 e 22 alla sola rete locale del nodo: si entra da lì e da nessun
+        # altro posto. Non è un blocco, è una cosa da sapere prima.
+        if not gestione and not any(ammette(r) for r in list(regole_cl) + list(n.get("fw_rules") or [])):
+            esito.add(ATTENZIONE, A, f"Nodo {nome}: politica {politica}, nessun IPSet `management` e nessuna regola che "
+                                     f"ammetta 8006 o 22. Si entra solo dalla rete locale del nodo: chi amministra da "
+                                     f"un'altra rete o dalla VPN si chiude fuori.", "manuale §15.4")
 
 
 def controlla_ceph_dettaglio(inv: dict, esito: Esito):
@@ -2343,6 +2504,316 @@ def controlla_notifiche(inv: dict, esito: Esito):
                                  "l'avviso resta lì.", "manuale §16.2")
 
 
+# ══════════════ anomalie: repository, destinazioni di backup, moduli ══════════════
+# Tre punti ciechi con la stessa forma: la configurazione sembra a posto e il
+# guasto si scopre il giorno in cui serve (l'aggiornamento, il ripristino, il
+# riavvio). Le raccolte fatte prima della 2.2 non hanno questi dati: le regole
+# tacciono, e lo dice un rilievo solo.
+
+SUITE_PVE = {"7": "bullseye", "8": "bookworm", "9": "trixie"}
+GIORNO = 86400
+
+
+def _repository_attivi(nodo: dict) -> list:
+    """[(file, indice, tipo, uri, suite, componenti)] di quelli accesi."""
+    voci = []
+    for f in (nodo.get("apt_repos") or {}).get("files") or []:
+        for i, x in enumerate(f.get("repositories") or []):
+            if not _acceso(x.get("Enabled", True)):
+                continue
+            for tipo in (x.get("Types") or ["deb"]):
+                for uri in (x.get("URIs") or []):
+                    for suite in (x.get("Suites") or []):
+                        voci.append((f.get("path") or "", i, tipo, uri.rstrip("/"), suite, tuple(x.get("Components") or [])))
+    return voci
+
+
+def _dominio(uri: str) -> str:
+    m = re.match(r"^[a-z+]+://(?:[^/@]*@)?([^/:]+)", uri)
+    return m.group(1).lower() if m else uri
+
+
+def controlla_repository(inv: dict, esito: Esito):
+    """Da dove il nodo prende i pacchetti, e se ci riesce davvero."""
+    for nome, blocco in (inv.get("nodi") or {}).items():
+        nodo = blocco.get("nodo") or {}
+        A = f"Nodo {nome} — repository"
+        repo = nodo.get("apt_repos")
+        if repo is not None:
+            for x in (repo.get("errors") or []):
+                esito.add(ATTENZIONE, A, f"apt non sa leggere {x.get('path')}: {str(x.get('error'))[:160]}. "
+                                         "I repository di quel file non valgono.", "manuale §1.6")
+            origini = {}
+            for x in (repo.get("infos") or []):
+                if x.get("kind") == "origin":
+                    origini[(x.get("path"), str(x.get("index")))] = str(x.get("message") or "")
+            attivi = _repository_attivi(nodo)
+            m = re.search(r"pve-manager/(\d+)", str((nodo.get("status") or {}).get("pveversion") or ""))
+            attesa = SUITE_PVE.get(m.group(1)) if m else None
+            altre, esterni, doppi, visti = set(), set(), set(), set()
+            for path, i, tipo, uri, suite, comp in attivi:
+                host = _dominio(uri)
+                di_casa = (host.endswith(("proxmox.com", "debian.org"))
+                           or re.match(r"\s*(Proxmox|Debian)", origini.get((path, str(i)), "")))
+                base = re.split(r"[-/]", suite)[0]
+                if di_casa and attesa and base in SUITE_PVE.values() and base != attesa:
+                    altre.add(f"{host} {suite}")
+                if not di_casa:
+                    esterni.add(host)
+                for c_ in (comp or ("",)):
+                    chiave = (tipo, uri, suite, c_)
+                    if chiave in visti:
+                        doppi.add(f"{uri} {suite} {c_}".strip())
+                    visti.add(chiave)
+            if altre:
+                esito.add(BLOCCANTE, A, f"Repository di un'altra versione di Debian (attesa {attesa}): {', '.join(sorted(altre))}. "
+                                        "Il prossimo aggiornamento mescola due versioni.", "manuale §19.4")
+            if attivi and not any("-security" in s or s.endswith("/updates") for _p, _i, _t, _u, s, _c in attivi):
+                esito.add(ATTENZIONE, A, "Nessun repository degli aggiornamenti di sicurezza di Debian: le correzioni urgenti "
+                                         "del sistema di base non arrivano.", "manuale §19.1")
+            # Il repository enterprise di Ceph è un'altra riga rispetto a quello di Proxmox, e si dimentica.
+            sub = nodo.get("subscription")
+            if sub is not None and sub.get("status") != "active" and any(
+                    _dominio(u).startswith("enterprise.proxmox") and "/ceph" in u for _p, _i, _t, u, _s, _c in attivi):
+                esito.add(ATTENZIONE, A, "Repository enterprise di Ceph attivo senza sottoscrizione: apt lo rifiuta e Ceph "
+                                         "non si aggiorna.", "manuale §1.6")
+            if esterni:
+                esito.add(INFO, A, f"Repository di terze parti attivi: {', '.join(sorted(esterni))}. Vanno riverificati prima "
+                                   "di ogni aggiornamento.", "manuale §2.5")
+            if doppi:
+                esito.add(INFO, A, f"Repository dichiarati due volte: {', '.join(sorted(doppi)[:4])}.", "manuale §1.6")
+        # «0 aggiornamenti disponibili» vale solo se l'elenco dei pacchetti è fresco.
+        giri = nodo.get("giri_apt")
+        finiti = sorted((g for g in giri or [] if g.get("endtime")), key=lambda g: g["endtime"])
+        adesso = istante_raccolta(inv)
+        if giri is not None and not finiti:
+            esito.add(ATTENZIONE, A, "Nessun aggiornamento dell'elenco dei pacchetti negli ultimi 30 giorni: il numero di "
+                                     "aggiornamenti disponibili non è attendibile.", "manuale §19.1")
+        elif finiti and finiti[-1].get("status") != "OK":
+            esito.add(ATTENZIONE, A, f"L'ultimo aggiornamento dell'elenco dei pacchetti è fallito ({str(finiti[-1].get('status'))[:120]}): "
+                                     "il numero di aggiornamenti disponibili non è attendibile.", "manuale §19.1")
+        elif finiti and adesso and adesso - finiti[-1]["endtime"] > 7 * GIORNO:
+            esito.add(ATTENZIONE, A, f"Elenco dei pacchetti fermo da {(adesso - finiti[-1]['endtime']) / GIORNO:.0f} giorni: "
+                                     "Proxmox lo aggiorna ogni giorno.", "manuale §19.1")
+
+
+def _giorni_ammessi(schedule: str) -> int:
+    """Ogni quanto deve comparire un backup, con un giorno di margine. Il
+    calendario di Proxmox è quello di systemd: senza giorni o date è giornaliero."""
+    s = (schedule or "").strip().lower()
+    if re.search(r"yearly|annually|quarterly|monthly|\d-\d|\*-\*-\d", s):
+        return 400 if re.search(r"yearly|annually", s) else (100 if "quarterly" in s else 33)
+    if re.match(r"(mon\.\.sun|\*|\d|daily|hourly|minutely)", s):
+        return 2
+    return 8
+
+
+def _coperti(job: dict, guest: list) -> list:
+    """I guest di un job, fra quelli elencati in cluster/resources."""
+    if job.get("node"):
+        guest = [g for g in guest if g.get("node") == job["node"]]
+    if _acceso(job.get("all", 0)):
+        fuori = set(str(job.get("exclude") or "").split(","))
+        return [g for g in guest if str(g.get("vmid")) not in fuori]
+    if job.get("pool"):
+        return [g for g in guest if g.get("pool") == job["pool"]]
+    scelti = set(str(job.get("vmid") or "").split(","))
+    return [g for g in guest if str(g.get("vmid")) in scelti]
+
+
+def controlla_destinazioni_backup(inv: dict, esito: Esito):
+    """Dove finiscono i backup: ci arrivano, ci stanno, si possono rileggere?"""
+    cl = inv.get("cluster") or {}
+    nodi = inv.get("nodi") or {}
+    adesso = istante_raccolta(inv)
+    jobs = [j for j in (cl.get("backup") or []) if _acceso(j.get("enabled", 1))]
+    defs = {d.get("storage"): d for d in (cl.get("storage_def") or [])}
+    tutti_i_nodi = {n.get("name") for n in (cl.get("status") or []) if n.get("type") == "node"} or set(nodi)
+
+    # 1 — il job punta a qualcosa che può riceverlo?
+    if cl.get("storage_def") is not None:
+        for j in jobs:
+            A = f"Backup — job {j.get('id')}"
+            if j.get("dumpdir"):
+                continue
+            nome = str(j.get("storage") or "local")
+            d = defs.get(nome)
+            if d is None:
+                esito.add(BLOCCANTE, A, f"Scrive su «{nome}», che non esiste più fra gli storage: il job fallisce.", "manuale §12.1")
+                continue
+            if _acceso(d.get("disable", 0)):
+                esito.add(BLOCCANTE, A, f"Scrive su «{nome}», che è disabilitato: il job fallisce.", "manuale §12.1")
+            if d.get("content") and "backup" not in str(d["content"]).split(","):
+                esito.add(BLOCCANTE, A, f"Scrive su «{nome}», che non accetta backup (contenuto: {d['content']}).", "manuale §12.1")
+            if d.get("nodes"):
+                senza = ({j["node"]} if j.get("node") else tutti_i_nodi) - set(str(d["nodes"]).split(","))
+                if senza:
+                    esito.add(ATTENZIONE, A, f"Scrive su «{nome}», che non è disponibile su {', '.join(sorted(senza))}: "
+                                             "i guest di quei nodi non si salvano.", "manuale §12.1")
+            if not j.get("prune-backups") and not j.get("maxfiles") and not d.get("prune-backups"):
+                pbs = d.get("type") == "pbs"
+                esito.add(INFO if pbs else ATTENZIONE, A,
+                          f"Nessuna regola di conservazione, né sul job né su «{nome}»: " +
+                          ("deve esserci sul Proxmox Backup Server, che questa verifica non legge."
+                           if pbs else "i backup si accumulano finché lo spazio finisce."), "manuale §12.7.1")
+            if len(tutti_i_nodi) == 1 and d.get("type") != "pbs" and not _acceso(d.get("shared", 0)):
+                esito.add(ATTENZIONE, A, f"Scrive su «{nome}», che risulta locale all'host: se si perde l'host si perdono "
+                                         "anche i backup.", "manuale §12.1")
+            if d.get("type") == "pbs" and not d.get("encryption-key"):
+                esito.add(INFO, A, f"«{nome}» riceve i backup senza cifratura: chi accede al server di backup li legge.", "manuale §12.8")
+
+    # 2 — lo spazio: oltre l'85% parla già la regola generale degli storage.
+    destinazioni = {str(j.get("storage") or "local") for j in jobs if not j.get("dumpdir")}
+    pieni = {}
+    for nome, blocco in nodi.items():
+        for s in ((blocco.get("nodo") or {}).get("storage") or []):
+            p = pct(s.get("used"), s.get("total"))
+            if s.get("storage") in destinazioni and p is not None and 75 <= p < 85:
+                dove = s["storage"] if s.get("shared") else f"{s['storage']} su {nome}"
+                pieni[dove] = max(p, pieni.get(dove, 0))
+    for dove, p in sorted(pieni.items()):
+        esito.add(ATTENZIONE, f"Backup — destinazione {dove}", f"Occupazione al {p:.0f}%: oltre il 75% manca il margine per "
+                                                              "la pulizia.", "manuale §17.11")
+
+    # 3 — com'è andata: gli ultimi giri di ogni nodo.
+    for nome, blocco in nodi.items():
+        dati = blocco.get("nodo") or {}
+        letti_giri = dati.get("giri_backup") or []
+        giri = sorted((g for g in letti_giri if g.get("endtime")), key=lambda g: g["endtime"])
+        # «WARNINGS: 2» è finito con avvisi, non fallito.
+        ko = [g for g in giri if not re.match(r"OK$|WARNINGS", str(g.get("status") or ""))]
+        if not ko:
+            continue
+        ultimo = ko[-1] is giri[-1]
+        # Elenco pieno (200 nelle raccolte vecchie): i 14 giorni non ci sono tutti, e si dice.
+        periodo = "negli ultimi 14 giorni"
+        if len(letti_giri) >= (dati.get("giri_backup_limite") or 200):
+            periodo = (f"negli ultimi {(adesso - giri[0]['endtime']) / GIORNO:.0f} giorni " if adesso else "") + "(elenco troncato)"
+        esito.add(BLOCCANTE if ultimo else ATTENZIONE, f"Backup — esiti su {nome}",
+                  ("L'ultimo backup è fallito. " if ultimo else "") +
+                  f"Backup falliti {periodo}: {len(ko)} su {len(giri)}. "
+                  f"Errore più recente: {str(ko[-1].get('status'))[:120]}.", "manuale §17.11")
+
+    # 4 — quello che c'è davvero nei depositi.
+    letti = dict(cl.get("backup_presenti") or {})
+    for nome, blocco in nodi.items():
+        for s, d in ((blocco.get("nodo") or {}).get("backup_presenti") or {}).items():
+            letti[f"{s} su {nome}"] = d
+    for dove, d in sorted(letti.items()):
+        A = f"Backup — destinazione {dove}"
+        if d.get("falliti"):
+            esito.add(BLOCCANTE, A, f"Verifica FALLITA per {len(d['falliti'])} backup: non sono ripristinabili "
+                                    f"({', '.join(str(x) for x in d['falliti'][:3])}{' …' if len(d['falliti']) > 3 else ''}).",
+                      "manuale §12.7.3")
+        if (defs.get(dove) or {}).get("type") == "pbs" and d.get("vecchi_non_verificati"):
+            esito.add(ATTENZIONE, A, f"Backup più vecchi di 8 giorni mai verificati: {d['vecchi_non_verificati']} su {d['vecchi']}. "
+                                     "Manca il job di verifica, o non arriva in fondo.", "manuale §12.7.3")
+
+    # 5 — ogni guest con un job ha un backup recente? Si giudica solo chi ha
+    # TUTTE le destinazioni lette: un deposito muto non è un deposito vuoto.
+    guest = [g for g in (cl.get("resources") or []) if g.get("type") in ("qemu", "lxc")]
+    attesi = {}
+    for j in jobs:
+        if j.get("dumpdir"):
+            continue
+        s = str(j.get("storage") or "local")
+        for g in _coperti(j, guest):
+            a = attesi.setdefault(str(g.get("vmid")), {"nome": g.get("name") or "", "giorni": 999, "depositi": set()})
+            a["giorni"] = min(a["giorni"], _giorni_ammessi(j.get("schedule") or j.get("starttime") or ""))
+            a["depositi"].add(s if s in letti else f"{s} su {g.get('node')}")
+    mai, vecchi = [], []
+    for vmid, a in sorted(attesi.items(), key=lambda x: int(x[0])):
+        if not adesso or not a["depositi"] <= set(letti):
+            continue
+        # Un guest migrato ha i backup dove stava prima: si guarda in tutti i depositi letti.
+        ultimo = max([(d.get("guest") or {}).get(vmid, {}).get("ultimo", 0) for d in letti.values()] or [0])
+        if not ultimo:
+            mai.append(f"{vmid} {a['nome']}".strip())
+        elif adesso - ultimo > a["giorni"] * GIORNO:
+            vecchi.append(f"{vmid} {a['nome']} ({(adesso - ultimo) / GIORNO:.0f} giorni)".strip())
+    for elenco, livello, testo in ((mai, BLOCCANTE, "Hanno un job ma nessun backup presente"),
+                                   (vecchi, ATTENZIONE, "Ultimo backup più vecchio di quanto il job preveda")):
+        if elenco:
+            esito.add(livello, "Backup — guest", f"{testo} ({len(elenco)}): {', '.join(elenco[:12])}"
+                                                 f"{' …' if len(elenco) > 12 else ''}.", "manuale §17.11")
+
+
+def dkms_per_kernel(testo: str) -> dict:
+    """{modulo/versione: {kernel compilati}} da `dkms status`, nelle due forme:
+    «r8168/8.053, 6.8.12-9-pve, x86_64: installed» e, più vecchia, «r8168, 8.053, …»."""
+    moduli = {}
+    for riga in (testo or "").splitlines():
+        testa, _, stato = riga.partition(":")
+        campi = [x.strip() for x in testa.split(",")]
+        if not stato.strip() or not campi[0]:
+            continue
+        if "/" not in campi[0] and len(campi) > 1:
+            campi = [f"{campi[0]}/{campi[1]}"] + campi[2:]
+        compilati = moduli.setdefault(campi[0], set())
+        if len(campi) > 1 and stato.strip().startswith("installed"):
+            compilati.add(campi[1])
+    return moduli
+
+
+MODULI_ZFS = {"zfs", "spl", "znvpair", "zcommon", "zavl", "zunicode", "zlua", "zzstd", "icp"}
+
+
+def controlla_moduli(inv: dict, esito: Esito):
+    """I moduli del kernel: ci saranno ancora dopo il prossimo riavvio?"""
+    muti = []
+    for nome, blocco in (inv.get("nodi") or {}).items():
+        nodo = blocco.get("nodo") or {}
+        mo = nodo.get("moduli")
+        if mo is None:
+            muti.append(nome)
+            continue
+        A = f"Nodo {nome} — moduli"
+        ker = kernel_installati(nodo)
+        bloccato = (nodo.get("kernel_bloccato") or "").strip()
+        prossimo = bloccato or (ker[-1] if ker else "")
+        if bloccato and ker and ordine_kernel(bloccato) < ordine_kernel(ker[-1]):
+            esito.add(ATTENZIONE, A, f"Il nodo è bloccato sul kernel {bloccato}, ma è installato il {ker[-1]}: "
+                                     "gli aggiornamenti del kernel non entrano in uso.", "manuale §19.1")
+        if prossimo:
+            for modulo, compilati in sorted(dkms_per_kernel(mo.get("dkms")).items()):
+                if prossimo not in compilati:
+                    esito.add(BLOCCANTE, A, f"Modulo {modulo} non compilato per il kernel del prossimo avvio ({prossimo}): dopo il "
+                                            "riavvio la scheda o lo storage che lo usa non c'è.", "manuale §19.1")
+        cpu = mo.get("cpu") or ""
+        pacchetto = "intel-microcode" if "GenuineIntel" in cpu else ("amd64-microcode" if "AuthenticAMD" in cpu else "")
+        if pacchetto and not mo.get("virtuale") and not re.search(rf"^{pacchetto} \S+ ii", mo.get("pacchetti") or "", re.M):
+            esito.add(ATTENZIONE, A, f"Pacchetto {pacchetto} non installato: le correzioni del processore arrivano solo con "
+                                     "il BIOS del server.", "manuale §2.5")
+        v = dict(re.findall(r"^(zfs|zfs-kmod)-(\d\S*)", mo.get("zfs") or "", re.M))
+        if len(v) == 2 and v["zfs"] != v["zfs-kmod"]:
+            esito.add(ATTENZIONE, A, f"Modulo ZFS in uso ({v['zfs-kmod']}) diverso dai comandi installati ({v['zfs']}): "
+                                     "riavvio pendente.", "manuale §19.1")
+        fuori = sorted(set(mo.get("fuori_albero") or []) - MODULI_ZFS)
+        if fuori:
+            esito.add(INFO, A, f"Moduli esterni al kernel di Proxmox in uso: {', '.join(fuori)}. Vanno riverificati a ogni "
+                               "aggiornamento del kernel.", "manuale §19.1")
+        if mo.get("dichiarati_assenti"):
+            esito.add(INFO, A, f"Moduli dichiarati all'avvio ma non caricati: {', '.join(mo['dichiarati_assenti'])}.", "")
+        avvisi = [x.strip() for x in (mo.get("avvisi_kernel") or "").splitlines() if x.strip()]
+        if avvisi:
+            ultimo = re.sub(r"^\[[^]]*\] *", "", avvisi[-1])[:140]      # via il tempo dall'avvio
+            esito.add(INFO, A, f"Il kernel segnala {len(avvisi)} problemi con moduli o firmware; l'ultimo: {ultimo}", "")
+    if muti:
+        esito.add(INFO, "Raccolta", f"Raccolta fatta con una versione precedente dello strumento ({', '.join(sorted(muti))}): "
+                                    "esiti dei backup, backup presenti e moduli del kernel non sono stati controllati.", "")
+
+    # Fra nodi: stesso driver, firmware diverso. Si confronta solo chi c'è su più nodi.
+    per = {}
+    for nome, blocco in (inv.get("nodi") or {}).items():
+        for s in (((blocco.get("nodo") or {}).get("moduli") or {}).get("schede") or {}).values():
+            if s.get("firmware") and s["firmware"] != "N/A":
+                per.setdefault(s.get("driver"), {}).setdefault(nome, set()).add(s["firmware"])
+    for driver, nodi in sorted(per.items()):
+        if len(nodi) > 1 and len({frozenset(x) for x in nodi.values()}) > 1:
+            esito.add(INFO, "Coerenza — host", f"Schede di rete {driver} con firmware diverso fra i nodi — " +
+                      " · ".join(f"{n}: {', '.join(sorted(f))}" for n, f in sorted(nodi.items())) + ".", "manuale §19.7")
+
+
 # ══════════════════════════ confronto fra due verifiche ══════════════════════════
 # «Due bloccanti a settembre e due a ottobre» possono essere quattro problemi
 # diversi. Per dire che cosa è stato CHIUSO serve riconoscere lo stesso rilievo
@@ -2411,7 +2882,7 @@ def confronta(prima: list, dopo: list) -> dict:
 
 # ────────────────────────────── report ──────────────────────────────
 
-ORDINE_CATEGORIE = ["Coerenza del cluster", "Cluster / corosync", "Nodo", "Hardware", "Storage", "Rete",
+ORDINE_CATEGORIE = ["Coerenza del cluster", "Cluster / corosync", "Backup", "Nodo", "Hardware", "Storage", "Rete",
                     "Performance", "VM — profilo di carico", "VM — parametri", "Container"]
 
 
@@ -2423,6 +2894,8 @@ def categoria_di(ambito: str) -> str:
         return "Coerenza del cluster"
     if ambito.startswith("Cluster"):
         return "Cluster / corosync"
+    if ambito.startswith("Backup"):
+        return "Backup"
     if ambito.startswith("VM "):
         return "VM — profilo di carico" if " — profilo " in ambito else "VM — parametri"
     if ambito.startswith("CT "):
@@ -2818,6 +3291,19 @@ def _piede_md() -> list:
     return ["---", "", f"*Generato da `audit-nodo.py` {VERSIONE_SCRIPT}. Solo lettura: nessuna configurazione è stata modificata.*"]
 
 
+def letture_fallite(inv: dict) -> list:
+    """Quello che la raccolta non è riuscita a leggere, cluster e nodi."""
+    errori = list(inv.get("errori") or [])
+    for nome, blocco in (inv.get("nodi") or {}).items():
+        errori += [f"{nome}: {e}" for e in (blocco.get("errori") or [])]
+    return errori
+
+
+def sezione_letture_md(inv: dict) -> list:
+    errori = letture_fallite(inv)
+    return (["## Dati non raccolti", ""] + [f"- {e}" for e in errori] + [""]) if errori else []
+
+
 def scrivi_inventario_md(path: Path, inv: dict, intest: dict, vms: list, asseg: dict):
     """Il file di INVENTARIO: cosa c'è. Nessun giudizio, solo dati."""
     multi = len(inv.get("nodi") or {}) > 1
@@ -2828,11 +3314,7 @@ def scrivi_inventario_md(path: Path, inv: dict, intest: dict, vms: list, asseg: 
     if vms:
         r += sezione_vm_md(vms, asseg, Esito(), multi, con_rilievi=False)
     r += sezione_lxc_md(inv)
-    errori = list(inv.get("errori") or [])
-    for nome, blocco in (inv.get("nodi") or {}).items():
-        errori += [f"{nome}: {e}" for e in (blocco.get("errori") or [])]
-    if errori:
-        r += ["## Dati non raccolti", ""] + [f"- {e}" for e in errori] + [""]
+    r += sezione_letture_md(inv)
     r += _piede_md()
     path.write_text("\n".join(r), encoding="utf-8")
 
@@ -2843,6 +3325,11 @@ def scrivi_rilievi_md(path: Path, esito: Esito, inv: dict, intest: dict, vms: li
     r = _intestazione_md("Rilievi Proxmox VE — " + str(intest.get("Cliente") or intest.get("Cluster")), intest)
     b, a, i = esito.conta(BLOCCANTE), esito.conta(ATTENZIONE), esito.conta(INFO)
     r += ["## Riepilogo esecutivo", "", f"**{b} bloccanti · {a} da valutare · {i} informativi**", ""]
+    fallite = len(letture_fallite(inv))
+    if fallite:
+        quante = "1 lettura non riuscita" if fallite == 1 else f"{fallite} letture non riuscite"
+        r += [f"⚠️ {quante}: su quei dati il rapporto tace, e tacere non vuol dire che sia tutto a posto. "
+              "L'elenco è in fondo, in «Dati non raccolti».", ""]
     per = raggruppa(esito.rilievi)
     r += _tab([(cat, sum(1 for x in rl if x.livello == BLOCCANTE), sum(1 for x in rl if x.livello == ATTENZIONE),
                sum(1 for x in rl if x.livello == INFO)) for cat, rl in per.items()], ("Categoria", "Bloccanti", "Da valutare", "Info"))
@@ -2873,6 +3360,7 @@ def scrivi_rilievi_md(path: Path, esito: Esito, inv: dict, intest: dict, vms: li
     if getattr(ARGOMENTI, "prontezza", False):
         r += sezione_prontezza_md(esito)
     r += sezione_comandi_md(esito)
+    r += sezione_letture_md(inv)
     r += sezione_regole_md(esito)
     r += _piede_md()
     path.write_text("\n".join(r), encoding="utf-8")
@@ -2912,11 +3400,11 @@ PRONTEZZA = [
     ("Rete", "§11.4.1", (
         "reti di servizio", "migrazione", "anelli", "Coerenza — rete", "Rete —", "Rete del nodo")),
     ("Sistema", "§11.4.2", (
-        "Coerenza — host", "orario", "Coerenza — firewall")),
+        "Coerenza — host", "orario", "Coerenza — firewall", "— repository", "— moduli")),
     ("Storage", "§4.1", (
         "Coerenza — storage", "storage", "ZFS")),
     ("Backup", "§11.4.3", (
-        "Cluster — notifiche",)),
+        "Cluster — notifiche", "Backup —")),
 ]
 
 
@@ -2933,7 +3421,9 @@ def sezione_prontezza_md(esito: Esito) -> list:
     righe, dettagli = [], []
     for area, fonte, indizi in PRONTEZZA:
         suoi = [x for x in esito.rilievi
-                if x.livello != INFO and any(s.lower() in x.ambito.lower() for s in indizi)]
+                if x.livello != INFO and (any(s.lower() in x.ambito.lower() for s in indizi)
+                                          # i rilievi sui job di un cluster stanno nell'ambito del cluster
+                                          or (area == "Backup" and x.ambito.startswith("Cluster") and "§12" in x.fonte))]
         b = sum(1 for x in suoi if x.livello == BLOCCANTE)
         giudizio = "da sistemare" if b else ("da valutare" if suoi else "a posto")
         righe.append((area, fonte, giudizio, b, len(suoi) - b))
@@ -3410,6 +3900,9 @@ def esegui(args):
     controlla_ceph_dettaglio(inv, esito)
     controlla_storage_dettaglio(inv, esito)
     controlla_notifiche(inv, esito)
+    controlla_repository(inv, esito)
+    controlla_destinazioni_backup(inv, esito)
+    controlla_moduli(inv, esito)
     for nome, blocco in inv["nodi"].items():
         controlla_rete_nodo(nome, blocco, inv, esito)
     if not args.solo_nodo:
