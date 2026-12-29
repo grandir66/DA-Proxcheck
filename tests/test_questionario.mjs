@@ -344,3 +344,15 @@ test('un filtro sconosciuto (bozza vecchia) non lascia la pagina vuota', () => {
   assert.equal(visibili, q.DOC.sezioni.length, 'un filtro ignoto deve comportarsi come «completo»');
   q.filtro = 'completo';
 });
+
+/* ───────────────────────── sicurezza ───────────────────────── */
+
+test('id e numero di una riga non escono dagli attributi (PXM-13)', () => {
+  const cattivo = '"><img src=x onerror=alert(1)>';
+  q.prova({}, { nodi: [{ id: cattivo }] });
+  const righe = [{ id: cattivo, numero: cattivo }];
+  const html = q.renderTabellaDin('vm', 'x', null, [{ key: 'nome', label: 'Nome', tipo: 'text' }], [], righe, 'x')
+    + q.renderNodi() + q.renderIpNodi({ titolo: 'x' });
+  assert.match(html, /data-rid=/);
+  assert.doesNotMatch(html, /<img/);
+});

@@ -1301,21 +1301,21 @@ function inputPer(campo, valore){
   let val = valore==null?'':valore;
   if(val==='' && campo.default!=null && campo.tipo!=='multi'){ val = String(campo.default); STATO.campi[campo.id] = val; }
   if(campo.tipo==='select'){
-    let h = `<select data-id="${campo.id}">`;
+    let h = `<select data-id="${escHtml(campo.id)}">`;
     (campo.opzioni||['']).forEach(o=>{ h += `<option value="${escHtml(o)}" ${o===val?'selected':''}>${escHtml(t(o))}</option>`; });
     h += `</select>`;
     if(campo.altro){
       const alt = STATO.campi[campo.id+'.altro'] || '';
-      h += `<input class="altro" type="text" data-id="${campo.id}.altro" placeholder="${escHtml(t('Specificare'))}" value="${escHtml(alt)}" ${val==='Altro'?'':'hidden'}>`;
+      h += `<input class="altro" type="text" data-id="${escHtml(campo.id)}.altro" placeholder="${escHtml(t('Specificare'))}" value="${escHtml(alt)}" ${val==='Altro'?'':'hidden'}>`;
     }
     return h;
   }
   if(campo.tipo==='check'){
     const scelte = String(val).split(', ').filter(Boolean);
-    let h = `<div class="checks" data-check="${campo.id}">`;
+    let h = `<div class="checks" data-check="${escHtml(campo.id)}">`;
     (campo.opzioni||[]).forEach(o=>{ h += `<label><input type="checkbox" data-check-opt="${escHtml(o)}" ${scelte.includes(o)?'checked':''}>${escHtml(t(o))}</label>`; });
     h += `</div>`;
-    if(campo.altro) h += `<input class="altro" type="text" data-id="${campo.id}.altro" placeholder="${escHtml(t('Altro (specificare)'))}" value="${escHtml(STATO.campi[campo.id+'.altro']||'')}">`;
+    if(campo.altro) h += `<input class="altro" type="text" data-id="${escHtml(campo.id)}.altro" placeholder="${escHtml(t('Altro (specificare)'))}" value="${escHtml(STATO.campi[campo.id+'.altro']||'')}">`;
     return h;
   }
   if(campo.tipo==='multi'){
@@ -1328,12 +1328,12 @@ function inputPer(campo, valore){
   }
   if(campo.tipo==='calc'){
     const tot = numeroCalc(campo); STATO.campi[campo.id] = tot ? String(Math.round(tot*100)/100) : '';
-    return `<div class="unita"><input type="number" data-id="${campo.id}" value="${tot?Math.round(tot*100)/100:''}" readonly title="${escHtml(t('Somma dei campi precedenti'))}"><span>${escHtml(t(campo.unita||''))}</span></div>`;
+    return `<div class="unita"><input type="number" data-id="${escHtml(campo.id)}" value="${tot?Math.round(tot*100)/100:''}" readonly title="${escHtml(t('Somma dei campi precedenti'))}"><span>${escHtml(t(campo.unita||''))}</span></div>`;
   }
-  if(campo.tipo==='textarea') return `<textarea data-id="${campo.id}" placeholder="${escHtml(t(campo.placeholder))}">${escHtml(val)}</textarea>`;
+  if(campo.tipo==='textarea') return `<textarea data-id="${escHtml(campo.id)}" placeholder="${escHtml(t(campo.placeholder))}">${escHtml(val)}</textarea>`;
   const tipo = campo.tipo==='date'?'date':campo.tipo==='number'?'number':'text';
   const attr = (tipo==='number' ? ` min="${campo.min??0}" step="any"` : '');
-  const inp = `<input type="${tipo}" data-id="${campo.id}" placeholder="${escHtml(t(campo.placeholder))}" value="${escHtml(val)}"${attr}>`;
+  const inp = `<input type="${tipo}" data-id="${escHtml(campo.id)}" placeholder="${escHtml(t(campo.placeholder))}" value="${escHtml(val)}"${attr}>`;
   return campo.unita ? `<div class="unita">${inp}<span>${escHtml(t(campo.unita))}</span></div>` : inp;
 }
 function escHtml(s){ return String(s??'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
@@ -1364,12 +1364,12 @@ function renderTabellaDin(id, titolo, nota, colonneBase, colonneExtra, righe, pl
   colonne.forEach(c=>{ h += `<th class="${visibile(c)?'':'hidden-col'}" data-col="${c.key}">${escHtml(t(c.label))}${c.rosso?' <span class="chip-r">•</span>':''}</th>`; });
   h += `<th></th></tr></thead><tbody>`;
   righe.forEach((r,i)=>{
-    h += `<tr data-rid="${r.id}"><td>${r.numero ?? (i+1)}</td>`;
+    h += `<tr data-rid="${escHtml(r.id)}"><td>${escHtml(r.numero ?? (i+1))}</td>`;
     colonne.forEach(c=>{
       const campoObj = {id:`${id}::${r.id}::${c.key}`, tipo:c.tipo, opzioni:c.opzioni};
       h += `<td class="${visibile(c)?'':'hidden-col'}" data-col="${c.key}">${inputPer(campoObj, r[c.key])}</td>`;
     });
-    h += `<td class="azione"><button type="button" data-rimuovi="${id}::${r.id}" title="${escHtml(t('Rimuovi riga'))}">✕</button></td></tr>`;
+    h += `<td class="azione"><button type="button" data-rimuovi="${id}::${escHtml(r.id)}" title="${escHtml(t('Rimuovi riga'))}">✕</button></td></tr>`;
   });
   h += `</tbody></table></div>
     <button type="button" class="aggiungi" data-aggiungi="${id}">+ ${escHtml(t(placeholderAggiungi))}</button>
@@ -1389,12 +1389,12 @@ function renderNodi(){
   COLONNE_NODI.forEach(c=>{ h += `<th class="${visibile(c)?'':'hidden-col'}" data-col="${c.key}">${escHtml(t(c.label))}</th>`; });
   h += `<th></th></tr></thead><tbody>`;
   STATO.nodi.forEach((r,i)=>{
-    h += `<tr data-rid="${r.id}"><td>${i+1}</td>`;
+    h += `<tr data-rid="${escHtml(r.id)}"><td>${i+1}</td>`;
     COLONNE_NODI.forEach(c=>{
       const campoObj = {id:`nodi::${r.id}::${c.key}`, tipo:c.tipo};
       h += `<td class="${visibile(c)?'':'hidden-col'}" data-col="${c.key}">${inputPer(campoObj, r[c.key])}</td>`;
     });
-    h += `<td class="azione"><button type="button" data-rimuovi="nodi::${r.id}">✕</button></td></tr>`;
+    h += `<td class="azione"><button type="button" data-rimuovi="nodi::${escHtml(r.id)}">✕</button></td></tr>`;
   });
   h += `</tbody></table></div><button type="button" class="aggiungi" data-aggiungi="nodi">+ ${escHtml(t('Aggiungi nodo'))}</button></div>`;
   return h;
@@ -1407,7 +1407,7 @@ function renderIpNodi(gruppo){
   colonne.forEach(c=>{ h += `<th class="${visibile(c)?'':'hidden-col'}">${escHtml(t(c.label))}${c.rosso?' <span class="chip-r">•</span>':''}</th>`; });
   h += `</tr></thead><tbody>`;
   STATO.nodi.forEach((r,i)=>{
-    h += `<tr data-rid="${r.id}"><td>${i+1}${r.modello?` <small style="color:var(--ink-3)">${escHtml(r.modello)}</small>`:''}</td>`;
+    h += `<tr data-rid="${escHtml(r.id)}"><td>${i+1}${r.modello?` <small style="color:var(--ink-3)">${escHtml(r.modello)}</small>`:''}</td>`;
     colonne.forEach(c=>{
       const campoObj = {id:`nodi::${r.id}::${c.key}`, placeholder:c.placeholder||''};
       h += `<td class="${visibile(c)?'':'hidden-col'}">${inputPer(campoObj, r[c.key])}</td>`;

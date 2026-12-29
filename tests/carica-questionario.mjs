@@ -52,7 +52,7 @@ export function caricaQuestionario() {
     trovaCampo, t, testoRegola,
     FONTI: (typeof FONTI !== 'undefined' ? FONTI : {}),
     MANUALE: (typeof MANUALE !== 'undefined' ? MANUALE : {}),
-    mdInHtml, ancoraId, fontiCitate, regoleApplicateMarkdown,
+    renderTabellaDin, renderNodi, renderIpNodi, mdInHtml, ancoraId, fontiCitate, regoleApplicateMarkdown,
     get filtro(){ return FILTRO; },
     set filtro(f){ FILTRO = f; },
     get lingua(){ return LINGUA; },
