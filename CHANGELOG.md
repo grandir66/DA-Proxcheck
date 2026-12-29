@@ -2,6 +2,20 @@
 
 Cosa è cambiato e **perché**, per chi non usa git. Più recenti in alto.
 
+## [Non rilasciato] — 2026-12-29 — Secondo giro di revisione: rilievi falsi e controlli muti
+
+- **Rete di migrazione**: Proxmox la restituisce come oggetto e lo strumento cercava un testo. Rete uguale a quella di corosync e
+  traffico in chiaro non si segnalavano. Se le opzioni non si leggono, ora il controllo tace.
+- **Firewall**: sull'host `enable` assente vale acceso, non spento; la politica in ingresso si legge dal cluster. Sono riconosciute
+  la macro SSH, gli intervalli di porte, le regole spente e l'IPSet `management`. «Ci si chiude fuori» passa da bloccante a da
+  valutare, perché Proxmox apre da solo alla propria rete locale.
+- **Una macchina non letta non riceve consigli**: prima ogni valore predefinito diventava un rilievo, con il comando pronto. Un nodo
+  che non ha risposto non è più «diverso» dagli altri, e i nodi per l'alta affidabilità si contano dal cluster.
+- **Il rapporto dichiara le letture fallite**: stavano solo nell'inventario.
+- **Raccolta vCenter**: gli errori si scrivono. Il questionario prende il totale vero delle macchine, e «Nessuna» si scrive solo se si
+  sono viste tutte. Una macchina non letta non è più «0 GB, caso ordinario».
+- **Questionario**: `id` e `numero` delle righe sono protetti prima di finire in pagina.
+
 ## [Non rilasciato] — 2026-12-29 — Anomalie di repository, destinazioni di backup e moduli (raccolta 2.2)
 
 Richiesta di Riccardo. Tre punti dove la configurazione sembra a posto e il guasto si scopre il giorno in cui serve.

@@ -497,6 +497,8 @@ cl["sdn_zones"] = api("/cluster/sdn/zones")
 cl["fw_options"] = api("/cluster/firewall/options")
 cl["fw_rules"] = api("/cluster/firewall/rules")
 cl["fw_groups"] = api("/cluster/firewall/groups")
+# L'insieme `management` apre 8006 e 22 verso i nodi senza una regola scritta.
+cl["fw_ipset"] = api("/cluster/firewall/ipset")
 # Le DEFINIZIONI degli storage: la vista per nodo dice cosa e' attivo, questa
 # dice com'e' dichiarato (nodes=, shared, prune).
 cl["storage_def"] = api("/storage")
@@ -960,6 +962,7 @@ class VM:
     agent: dict = field(default_factory=dict)
     rrd: list = field(default_factory=list)
     lista: dict = field(default_factory=dict)
+    letta: bool = True      # False: la configurazione non si è letta, e non si giudica
 
     @property
     def running(self):
@@ -971,7 +974,8 @@ def costruisci_vms(inv: dict) -> list:
     for nome_nodo, blocco in (inv.get("nodi") or {}).items():
         for vmid, d in (blocco.get("vms") or {}).items():
             cfg = normalizza_config(d.get("config"))
-            vms.append(VM(vmid=vmid, nome=cfg.get("name", f"vmid-{vmid}"), nodo=nome_nodo, config=cfg,
+            nome = cfg.get("name") or (d.get("lista") or {}).get("name") or f"vmid-{vmid}"
+            vms.append(VM(vmid=vmid, nome=nome, nodo=nome_nodo, config=cfg, letta=bool(cfg),
                           status=d.get("status") or {}, snapshot=d.get("snapshot") or [],
                           pending=d.get("pending") or [], agent=d.get("agent") or {},
                           rrd=d.get("rrd") or [], lista=d.get("lista") or {}))
@@ -1385,6 +1389,14 @@ def controlla_generali(vm: VM, inv: dict, esito: Esito):
     cfg, st = vm.config, vm.status or {}
     A = ambito_vm(vm, inv)
     G = "manuale"
+    nbu = {str(x.get("vmid")) for x in (inv.get("cluster", {}).get("not_backed_up") or [])}
+    if vm.vmid in nbu:
+        esito.add(ATTENZIONE, A, "Non inclusa in nessun job di backup.", "manuale §12.1")
+    if not vm.letta:
+        # Su una configurazione vuota ogni valore predefinito sembra una scelta
+        # sbagliata, e il rapporto porterebbe comandi `qm set` pronti (PXM-22).
+        esito.add(INFO, A, "Configurazione non letta: i controlli su questa macchina sono stati saltati.")
+        return
     host_cpu = (((inv.get("nodi") or {}).get(vm.nodo) or {}).get("nodo") or {}).get("status", {}).get("cpuinfo") or {}
     # Il tetto per VM sono le CPU logiche del nodo (i thread), non i core:
     # oltre, Proxmox non la avvia (`MAX <n> vcpus allowed per VM on this node`,
@@ -1531,15 +1543,12 @@ def controlla_generali(vm: VM, inv: dict, esito: Esito):
             stt = it.get("statistics") or {} if isinstance(it, dict) else {}
             if stt.get("rx-errs") or stt.get("tx-errs"):
                 esito.add(INFO, A, f"{it.get('name')} nel guest: errori rx/tx {stt.get('rx-errs', 0)}/{stt.get('tx-errs', 0)}.", "guest agent")
-    elif cfg.get("onboot") == "1":
+    elif cfg.get("onboot") == "1" and e_spenta(vm):
         esito.add(INFO, A, "Spenta ma con onboot=1: ripartirà al prossimo riavvio del nodo.", f"{G} §8.6")
-    nbu = {str(x.get("vmid")) for x in (inv.get("cluster", {}).get("not_backed_up") or [])}
-    if vm.vmid in nbu:
-        esito.add(ATTENZIONE, A, "Non inclusa in nessun job di backup.", "manuale §12.1")
 
 
 def controlla_profilo(vm: VM, pid: str, inv: dict, esito: Esito):
-    if pid == NON_CLASSIFICATA or pid not in PROFILI:
+    if pid == NON_CLASSIFICATA or pid not in PROFILI or not vm.letta:
         return
     p, cfg = PROFILI[pid], vm.config
     A = ambito_vm(vm, inv) + f" — profilo {p['nome']}"
@@ -1595,7 +1604,11 @@ def controlla_profilo(vm: VM, pid: str, inv: dict, esito: Esito):
 
 def controlla_lxc(ctid: str, d: dict, inv: dict, esito: Esito):
     cfg = normalizza_config(d.get("config"))
-    A = f"CT {ctid} ({cfg.get('hostname', '')})" + (f" @{d.get('nodo')}" if len(inv.get('nodi') or {}) > 1 else "")
+    nome = cfg.get("hostname") or (d.get("lista") or {}).get("name") or ""
+    A = f"CT {ctid} ({nome})" + (f" @{d.get('nodo')}" if len(inv.get('nodi') or {}) > 1 else "")
+    if not cfg:
+        esito.add(INFO, A, "Configurazione non letta: i controlli su questo container sono stati saltati.")
+        return
     if cfg.get("unprivileged", "0") != "1":
         esito.add(ATTENZIONE, A, "Container privilegiato: un'evasione compromette l'host. Preferire unprivileged.", "manuale §10.2")
     if cfg.get("protection", "0") != "1" and cfg.get("onboot") == "1":
@@ -1764,6 +1777,7 @@ def controlla_coerenza_rete(inv: dict, esito: Esito):
     if len(nodi) < 2:
         return
     A = "Coerenza — rete"
+    letti = {n for n, b in nodi.items() if (b.get("nodo") or {}).get("network") is not None}
     reti = {n: reti_di(b) for n, b in nodi.items()}
     mtus = {n: mtu_di(b) for n, b in nodi.items()}
 
@@ -1789,7 +1803,7 @@ def controlla_coerenza_rete(inv: dict, esito: Esito):
                 if voce.get("type") == genere:
                     presenza.setdefault(nome, []).append(nodo)
         for nome, dove in sorted(presenza.items()):
-            mancano = sorted(set(nodi) - set(dove))
+            mancano = sorted(letti - set(dove))
             if mancano:
                 esito.add(ATTENZIONE, A, f"{etichetta} {nome} esiste su {', '.join(sorted(dove))} ma non su {', '.join(mancano)}.",
                           "manuale §2.6")
@@ -1960,8 +1974,12 @@ def controlla_migrazione(inv: dict, esito: Esito):
     if len(nodi) < 2:
         return
     A = "Cluster — migrazione"
-    opzioni = (inv.get("cluster") or {}).get("options") or {}
-    dichiarata = str(opzioni.get("migration") or "")
+    opzioni = (inv.get("cluster") or {}).get("options")
+    if opzioni is None:
+        return      # non lette: «nessuna rete dichiarata» sarebbe inventato
+    # L'API la restituisce come oggetto, il file di configurazione come testo.
+    grezza = opzioni.get("migration") or ""
+    dichiarata = ",".join(f"{k}={v}" for k, v in grezza.items()) if isinstance(grezza, dict) else str(grezza)
     servizio = reti_di_servizio(inv)
 
     if not dichiarata:
@@ -1978,7 +1996,7 @@ def controlla_migrazione(inv: dict, esito: Esito):
         if a_che_serve:
             liv = BLOCCANTE if a_che_serve == "corosync" else ATTENZIONE
             esito.add(liv, A, f"La rete di migrazione ({m.group(1)}) è la stessa di {a_che_serve}.", "manuale §1.3, §3.3")
-    if "type=insecure" in dichiarata and not m:
+    if "insecure" in dichiarata.replace("type=", "").split(",") and not m:
         esito.add(BLOCCANTE, A, "Migrazione «insecure» senza una rete dedicata dichiarata: i dati viaggiano in chiaro sulla rete comune.",
                   "manuale §1.3")
 
@@ -2005,7 +2023,10 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
         esito.add(ATTENZIONE, A, f"Kernel in esecuzione diverso fra i nodi — {_elenca(per)}. "
                                  f"Un nodo non è stato riavviato dopo l'aggiornamento.", "manuale §19.3")
 
-    conti = _valori_per_nodo(inv, lambda n, b: len((b.get("nodo") or {}).get("apt_update") or []))
+    def pendenti(_n, b):
+        v = (b.get("nodo") or {}).get("apt_update")
+        return None if v is None else len(v)
+    conti = _valori_per_nodo(inv, pendenti)
     numeri = [int(x) for x in conti]
     if numeri and max(numeri) - min(numeri) > 20:
         esito.add(ATTENZIONE, A, f"Aggiornamenti pendenti molto diversi fra i nodi — {_elenca(conti)}.", "manuale §19.1")
@@ -2022,7 +2043,10 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
         esito.add(BLOCCANTE, A, f"Repository configurati diversi fra i nodi: {len(per)} combinazioni. "
                                 f"Gli aggiornamenti non porteranno gli stessi pacchetti.", "manuale §1.6")
 
-    per = _valori_per_nodo(inv, lambda n, b: ((b.get("nodo") or {}).get("subscription") or {}).get("level") or "nessuna")
+    def livello(_n, b):
+        v = (b.get("nodo") or {}).get("subscription")
+        return None if v is None else v.get("level") or "nessuna"
+    per = _valori_per_nodo(inv, livello)
     if len(per) > 1:
         esito.add(ATTENZIONE, A, f"Livello di subscription diverso fra i nodi — {_elenca(per)}.", "manuale §1.6")
 
@@ -2035,7 +2059,9 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
                   "manuale §2.5")
 
     def risorse(_n, b):
-        st = (b.get("nodo") or {}).get("status") or {}
+        st = (b.get("nodo") or {}).get("status")
+        if not st:
+            return None
         return f"{(st.get('cpuinfo') or {}).get('cpus')} vCPU, {round(((st.get('memory') or {}).get('total') or 0) / 1e9)} GB"
     per = _valori_per_nodo(inv, risorse)
     if len(per) > 1:
@@ -2048,7 +2074,7 @@ def controlla_coerenza_host(inv: dict, esito: Esito):
         for s in ((b.get("nodo") or {}).get("storage") or []):
             per_storage.setdefault(s.get("storage"), {})[nome] = s
     for nome, dove in sorted(per_storage.items()):
-        mancano = sorted(set(nodi) - set(dove))
+        mancano = sorted({n for n, b in nodi.items() if (b.get("nodo") or {}).get("storage") is not None} - set(dove))
         if mancano:
             liv = BLOCCANTE if any(s.get("shared") for s in dove.values()) else ATTENZIONE
             esito.add(liv, "Coerenza — storage", f"Lo storage «{nome}» non c'è su {', '.join(mancano)} "
@@ -2164,7 +2190,6 @@ def controlla_replica_ha(inv: dict, esito: Esito):
     cl = inv.get("cluster") or {}
     repliche = cl.get("replication") or []
     risorse = cl.get("ha_resources") or []
-    regole = cl.get("ha_rules") or []
     stato = cl.get("ha_status") or []
     A = "Cluster — replica e HA"
     if not repliche and not risorse:
@@ -2177,7 +2202,7 @@ def controlla_replica_ha(inv: dict, esito: Esito):
         esito.add(ATTENZIONE, A, f"{len(soli)} guest replicati ma non in HA ({', '.join(soli)}): la copia c'è, "
                                  f"ma in caso di guasto non la accende nessuno.", "manuale §4.5, §7.1")
 
-    if risorse and not regole:
+    if risorse and cl.get("ha_rules") == []:      # None: non lette, o PVE prima della 9
         esito.add(ATTENZIONE, A, "Nessuna regola HA definita: una risorsa può ripartire su un nodo dove la sua replica non arriva.",
                   "manuale §7.5")
 
@@ -2217,7 +2242,9 @@ def controlla_replica_ha(inv: dict, esito: Esito):
                                         f"sincronizzazione risaliva a {ore:.0f} ore prima, contro una cadenza "
                                         f"di {atteso // 60} minuti.", "manuale §4.5")
 
-    if risorse and len(inv.get("nodi") or {}) < 3:
+    # I nodi del cluster, non quelli raccolti: con `--solo-questo-nodo` se ne raccoglie uno.
+    nel_cluster = sum(1 for x in cl.get("status") or [] if x.get("type") == "node") or len(inv.get("nodi") or {})
+    if risorse and nel_cluster < 3:
         qd = "qdevice" in (nodo_ingresso(inv).get("corosync_conf") or "").lower()
         if not qd:
             esito.add(BLOCCANTE, A, "HA attivo con meno di tre nodi e senza QDevice: al primo guasto non c'è quorum "
@@ -2252,17 +2279,19 @@ def controlla_firewall(inv: dict, esito: Esito):
     acceso_dc = dc_noto and str(opz_cl.get("enable", "")) == "1"
     regole_cl = cl.get("fw_rules") or []
 
-    spenti = []
-    for nome, b in nodi.items():
-        opz = (b.get("nodo") or {}).get("fw_options")
-        if isinstance(opz, dict) and str(opz.get("enable", "")) != "1":
-            spenti.append(nome)
+    # Sull'host `enable` assente vale ACCESO: Proxmox lo scrive solo quando
+    # qualcuno lo tocca (`pve-firewall`, host.fw, predefinito 1). Al datacenter
+    # è il contrario: assente vale spento (PXM-21).
+    def host_acceso(opz) -> bool:
+        return _acceso(opz.get("enable", 1))
+    spenti = [n for n, o in per_nodo.items() if isinstance(o, dict) and not host_acceso(o)]
+    acceso_a_mano = [n for n, o in per_nodo.items() if isinstance(o, dict) and str(o.get("enable", "")) == "1"]
 
     # Firewall spento dappertutto: è la sesta delle sette misure del manuale.
     # Attenzione e non bloccante — un nodo dietro un perimetro può legittimamente
     # non usarlo, ma la scelta va vista, non subita.
     noti = [n for n, o in per_nodo.items() if isinstance(o, dict)]
-    if noti and len(spenti) == len(noti) and not acceso_dc:
+    if noti and not acceso_dc and (len(spenti) == len(noti) or (dc_noto and not acceso_a_mano)):
         dove = "su questo host" if len(noti) == 1 else f"su tutti i {len(noti)} nodi"
         esito.add(ATTENZIONE, A, f"Firewall di Proxmox spento {dove}"
                                  + ("" if dc_noto else " (l'interruttore del datacenter non è leggibile su questa versione)")
@@ -2276,17 +2305,45 @@ def controlla_firewall(inv: dict, esito: Esito):
         esito.add(BLOCCANTE, A,
                   f"{len(regole_cl)} regole definite a livello di cluster e nessun host che le applica: "
                   f"esistono sulla carta e non in esercizio.", "manuale §15.3, §15.5")
-    if dc_noto and not acceso_dc and any(str(((b.get('nodo') or {}).get('fw_options') or {}).get('enable', '')) == '1'
-                                         for b in nodi.values()):
+    if dc_noto and not acceso_dc and acceso_a_mano:
         esito.add(BLOCCANTE, A, "Firewall acceso su un host ma spento al datacenter: l'interruttore generale vince.",
                   "manuale §15.3")
 
     # FW-04: lo stesso interruttore deve stare nella stessa posizione ovunque.
-    per = _valori_per_nodo(inv, lambda n, b: ("acceso" if str(((b.get("nodo") or {}).get("fw_options") or {}).get("enable", "")) == "1"
-                                              else "spento") if isinstance((b.get("nodo") or {}).get("fw_options"), dict) else None)
+    per = _valori_per_nodo(inv, lambda n, b: ("acceso" if host_acceso(per_nodo[n]) else "spento")
+                           if isinstance(per_nodo[n], dict) else None)
     if len(per) > 1:
         esito.add(BLOCCANTE, "Coerenza — firewall", f"Firewall dell'host in stati diversi fra i nodi — {_elenca(per)}.",
                   "manuale §15.3")
+
+    # La politica in ingresso è una sola e sta sul cluster: host.fw non ce l'ha.
+    politica = str((opz_cl or {}).get("policy_in") or "DROP").upper() if dc_noto else ""
+    if acceso_dc and politica not in ("DROP", "REJECT"):
+        esito.add(ATTENZIONE, A, f"Politica in ingresso «{politica}» con il firewall acceso: passa tutto quello che "
+                                 f"una regola non vieta.", "manuale §15.2")
+    gestione = any(x.get("name") == "management" for x in cl.get("fw_ipset") or [])
+
+    def ammette(r) -> bool:
+        """Una regola accesa che lascia entrare da 8006 o da SSH. Un gruppo
+        potrebbe: non si sa cosa contiene, e nel dubbio si tace."""
+        if not _acceso(r.get("enable", 1)):
+            return False
+        if r.get("type") == "group":
+            return True
+        if str(r.get("action", "")).upper() != "ACCEPT" or r.get("type", "in") != "in":
+            return False
+        if r.get("macro"):
+            return str(r["macro"]).upper() == "SSH"
+        porte = str(r.get("dport") or "")
+        if not porte:
+            return str(r.get("proto") or "tcp").lower() == "tcp"
+        for p in porte.split(","):
+            da, _, a = p.strip().partition(":")
+            if p.strip().lower() == "ssh":
+                return True
+            if da.isdigit() and any(int(da) <= x <= int(a if a.isdigit() else da) for x in (22, 8006)):
+                return True
+        return False
 
     for nome, b in nodi.items():
         n = b.get("nodo") or {}
@@ -2295,19 +2352,15 @@ def controlla_firewall(inv: dict, esito: Esito):
             esito.add(ATTENZIONE, f"Rete — nodo {nome}" if len(nodi) > 1 else "Rete del nodo",
                       "Il firewall ha modifiche in attesa di essere applicate (`pending changes`).", "manuale §15.4")
         opz = n.get("fw_options")
-        if not isinstance(opz, dict) or str(opz.get("enable", "")) != "1":
+        if not acceso_dc or not isinstance(opz, dict) or not host_acceso(opz) or politica not in ("DROP", "REJECT"):
             continue
-        if str(opz.get("policy_in", "DROP")).upper() not in ("DROP", "REJECT"):
-            esito.add(ATTENZIONE, A, f"Nodo {nome}: politica in ingresso «{opz.get('policy_in')}» con il firewall acceso.",
-                      "manuale §15.2")
-        # FW-06: prima di chiudere, controllare che resti aperta la porta da cui si entra.
-        porte = set()
-        for r in list(regole_cl) + list(n.get("fw_rules") or []):
-            if str(r.get("action", "")).upper() == "ACCEPT":
-                porte |= {p.strip() for p in str(r.get("dport") or "").replace(":", ",").split(",") if p.strip()}
-        if not ({"8006", "22"} & porte) and str(opz.get("policy_in", "DROP")).upper() == "DROP":
-            esito.add(BLOCCANTE, A, f"Nodo {nome}: firewall acceso, politica DROP e nessuna regola che ammetta "
-                                    f"8006 o 22. Accendendolo ci si chiude fuori.", "manuale §15.4")
+        # FW-06: la porta da cui si entra. Senza niente di scritto Proxmox apre
+        # 8006 e 22 alla sola rete locale del nodo: si entra da lì e da nessun
+        # altro posto. Non è un blocco, è una cosa da sapere prima.
+        if not gestione and not any(ammette(r) for r in list(regole_cl) + list(n.get("fw_rules") or [])):
+            esito.add(ATTENZIONE, A, f"Nodo {nome}: politica {politica}, nessun IPSet `management` e nessuna regola che "
+                                     f"ammetta 8006 o 22. Si entra solo dalla rete locale del nodo: chi amministra da "
+                                     f"un'altra rete o dalla VPN si chiude fuori.", "manuale §15.4")
 
 
 def controlla_ceph_dettaglio(inv: dict, esito: Esito):
@@ -3226,6 +3279,19 @@ def _piede_md() -> list:
     return ["---", "", f"*Generato da `audit-nodo.py` {VERSIONE_SCRIPT}. Solo lettura: nessuna configurazione è stata modificata.*"]
 
 
+def letture_fallite(inv: dict) -> list:
+    """Quello che la raccolta non è riuscita a leggere, cluster e nodi."""
+    errori = list(inv.get("errori") or [])
+    for nome, blocco in (inv.get("nodi") or {}).items():
+        errori += [f"{nome}: {e}" for e in (blocco.get("errori") or [])]
+    return errori
+
+
+def sezione_letture_md(inv: dict) -> list:
+    errori = letture_fallite(inv)
+    return (["## Dati non raccolti", ""] + [f"- {e}" for e in errori] + [""]) if errori else []
+
+
 def scrivi_inventario_md(path: Path, inv: dict, intest: dict, vms: list, asseg: dict):
     """Il file di INVENTARIO: cosa c'è. Nessun giudizio, solo dati."""
     multi = len(inv.get("nodi") or {}) > 1
@@ -3236,11 +3302,7 @@ def scrivi_inventario_md(path: Path, inv: dict, intest: dict, vms: list, asseg: 
     if vms:
         r += sezione_vm_md(vms, asseg, Esito(), multi, con_rilievi=False)
     r += sezione_lxc_md(inv)
-    errori = list(inv.get("errori") or [])
-    for nome, blocco in (inv.get("nodi") or {}).items():
-        errori += [f"{nome}: {e}" for e in (blocco.get("errori") or [])]
-    if errori:
-        r += ["## Dati non raccolti", ""] + [f"- {e}" for e in errori] + [""]
+    r += sezione_letture_md(inv)
     r += _piede_md()
     path.write_text("\n".join(r), encoding="utf-8")
 
@@ -3251,6 +3313,11 @@ def scrivi_rilievi_md(path: Path, esito: Esito, inv: dict, intest: dict, vms: li
     r = _intestazione_md("Rilievi Proxmox VE — " + str(intest.get("Cliente") or intest.get("Cluster")), intest)
     b, a, i = esito.conta(BLOCCANTE), esito.conta(ATTENZIONE), esito.conta(INFO)
     r += ["## Riepilogo esecutivo", "", f"**{b} bloccanti · {a} da valutare · {i} informativi**", ""]
+    fallite = len(letture_fallite(inv))
+    if fallite:
+        quante = "1 lettura non riuscita" if fallite == 1 else f"{fallite} letture non riuscite"
+        r += [f"⚠️ {quante}: su quei dati il rapporto tace, e tacere non vuol dire che sia tutto a posto. "
+              "L'elenco è in fondo, in «Dati non raccolti».", ""]
     per = raggruppa(esito.rilievi)
     r += _tab([(cat, sum(1 for x in rl if x.livello == BLOCCANTE), sum(1 for x in rl if x.livello == ATTENZIONE),
                sum(1 for x in rl if x.livello == INFO)) for cat, rl in per.items()], ("Categoria", "Bloccanti", "Da valutare", "Info"))
@@ -3281,6 +3348,7 @@ def scrivi_rilievi_md(path: Path, esito: Esito, inv: dict, intest: dict, vms: li
     if getattr(ARGOMENTI, "prontezza", False):
         r += sezione_prontezza_md(esito)
     r += sezione_comandi_md(esito)
+    r += sezione_letture_md(inv)
     r += sezione_regole_md(esito)
     r += _piede_md()
     path.write_text("\n".join(r), encoding="utf-8")

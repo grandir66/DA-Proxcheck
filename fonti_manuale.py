@@ -18,7 +18,7 @@ MANUALE = {
  "versione": "1.0",
  "verificato": "2026-09-01",
  "repo": "DA-Proxmox-Docs",
- "estratto_il": "2026-12-28"
+ "estratto_il": "2026-12-29"
 }
 
 FONTI = {
@@ -179,21 +179,21 @@ FONTI = {
   "file": "manuale/15-firewall.md",
   "riga": 31,
   "parte": "Parte 15",
-  "testo": "Perché il firewall protegga davvero una VM servono **due abilitazioni distinte**:\n\n1. Il firewall **generale**, a livello datacenter o nodo\n2. Il flag **Firewall sulla singola scheda di rete** della VM\n\nManca uno dei due e non filtra nulla. È la causa numero uno delle segnalazioni \"il firewall non funziona\".",
+  "testo": "Perché il firewall protegga davvero una VM servono **due abilitazioni distinte**:\n\n1. Il firewall **generale**, a livello datacenter o nodo\n2. Il flag **Firewall sulla singola scheda di rete** della VM\n\nManca uno dei due e non filtra nulla. È la causa numero uno delle segnalazioni \"il firewall non funziona\".\n\nAnche fra datacenter e host gli interruttori sono due, e **i valori predefiniti sono opposti**: al datacenter il firewall nasce **spento**, sull'host nasce **acceso** e si scrive nella configurazione solo se qualcuno lo tocca. Quindi basta accendere il datacenter perché ogni host filtri, salvo quelli dove è scritto `enable: 0`. La politica in ingresso è una sola, e sta al datacenter.",
   "troncato": 0
  },
  "§15.4": {
   "titolo": "§15.4 Passo passo — attivare il firewall senza chiudersi fuori",
   "file": "manuale/15-firewall.md",
-  "riga": 40,
+  "riga": 42,
   "parte": "Parte 15",
-  "testo": "Il firewall è **disattivato per default**. Attivarlo senza preparazione è il modo più rapido per perdere l'accesso al cluster.\n\n**Passo 0 — Aprire una sessione SSH verso un nodo e lasciarla aperta.** Se qualcosa va storto è l'unica via di rientro.\n\n**Passo 1 — Definire l'IPSet `management`.**\n`Datacenter → Firewall → IPSet → Create`, nome **`management`**. Aggiungere le reti da cui si amministra il cluster: la LAN dell'ufficio, la VPN, la subnet dei nodi.\n\nQuesto IPSet ha un significato speciale: con la policy in ingresso su DROP, restano comunque consentiti verso **gli host** i servizi di gestione **provenienti dagli indirizzi elencati qui**.\n\n**Passo 2 — Controllare le regole di default.** Con policy in ingresso o in uscita su DROP/REJECT restano sempre permessi:\n\n- il traffico sull'interfaccia di loopback\n- le connessioni già stabilite\n- il protocollo IGMP\n- dagli host di gestione: TCP 8006 (interfaccia web), 5900-5999 (console VNC), 3128 (proxy SPICE), 22 (SSH), 60000-60050 (migrazione)\n\n**Passo 3 — Attivare il firewall a livello datacenter.**\n`Datacenter → Firewall → Options → Firewall: Yes`.\nLasciare per ora `Input Policy: DROP` e `Output Policy: ACCEPT`.\n\n**Passo 4 — Verificare l'accesso** dall'interfaccia web e dalla sessione SSH già aperta, poi da una **nuova** sessione.\n\n**Passo 5 — Aggiungere le regole per gli altri servizi** che devono raggiungere i nodi: backup, monitoraggio, NTP, storage.\n\n**Passo 6 — Solo dopo**, abilitare il firewall sulle singole VM.",
-  "troncato": 0
+  "testo": "Il firewall è **disattivato per default**. Attivarlo senza preparazione è il modo più rapido per perdere l'accesso al cluster.\n\n**Passo 0 — Aprire una sessione SSH verso un nodo e lasciarla aperta.** Se qualcosa va storto è l'unica via di rientro.\n\n**Passo 1 — Definire l'IPSet `management`.**\n`Datacenter → Firewall → IPSet → Create`, nome **`management`**. Aggiungere le reti da cui si amministra il cluster: la LAN dell'ufficio, la VPN, la subnet dei nodi.\n\nQuesto IPSet ha un significato speciale: con la policy in ingresso su DROP, restano comunque consentiti verso **gli host** i servizi di gestione **provenienti dagli indirizzi elencati qui**.\n\n**Passo 2 — Controllare le regole di default.** Con policy in ingresso o in uscita su DROP/REJECT restano sempre permessi:\n\n- il traffico sull'interfaccia di loopback\n- le connessioni già stabilite\n- il protocollo IGMP\n- dagli host di gestione: TCP 8006 (interfaccia web), 5900-5999 (console VNC), 3128 (proxy SPICE), 22 (SSH), 60000-60050 (migrazione)\n\nLa rete locale del nodo (`pve-firewall localnet`) è sempre fra gli host di gestione, anche senza l'IPSet: chi sta lì entra comunque, chi amministra da un'altra rete o dalla VPN no.\n\n**Passo 3 — Attivare il firewall a livello datacenter.**\n`Datacenter → Firewall → Options → Firewall: Yes`.\nLasciare per ora `Input Policy: DROP` e `Output Policy: ACCEPT`.\n\n**Passo 4 — Verificare l'accesso** dall'interfaccia web e dalla sessione SSH già aperta, poi da una **nuova** sessione.",
+  "troncato": 1
  },
  "§15.5": {
   "titolo": "§15.5 Le voci del menu, livello per livello",
   "file": "manuale/15-firewall.md",
-  "riga": 68,
+  "riga": 72,
   "parte": "Parte 15",
   "testo": "| Voce | Contenuto |\n|---|---|\n| **Firewall** | Regole valide per **tutti** i nodi del cluster |\n| **Options** | Abilitazione generale, policy di input/output/forward, log |\n| **Security Group** | Gruppi di regole riutilizzabili |\n| **Alias** | Nomi simbolici per indirizzi e reti |\n| **IPSet** | Insiemi di indirizzi, incluso lo speciale `management` |\n\n| Voce | Contenuto |\n|---|---|\n| **Firewall** | Regole specifiche di quel nodo — **prevalgono** su quelle del datacenter |\n| **Options** | Policy del nodo, log, NDP, `nftables`, protezione SMURF, filtro TCP flags |\n| **Log** | Traffico registrato |\n\n| Voce | Contenuto |\n|---|---|\n| **Firewall** | Regole della VM |\n| **Options** | Abilitazione, policy, DHCP, NDP, Router Advertisement, IP Filter, MAC filter |\n| **Alias** e **IPSet** | Definizioni locali alla VM |\n| **Log** | Traffico registrato |",
   "troncato": 0

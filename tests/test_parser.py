@@ -386,14 +386,15 @@ def test_firewall_coerente_e_acceso_ovunque_non_e_un_rilievo():
     assert not [r for r in e.rilievi if r.livello == an.BLOCCANTE]
 
 
-def test_accendere_il_firewall_senza_lasciarsi_una_porta_e_bloccante():
-    """Anti-lockout: politica DROP e nessuna regola che ammetta 8006 o 22
-    significa chiudersi fuori dal proprio nodo."""
+def test_accendere_il_firewall_senza_lasciarsi_una_porta_si_segnala():
+    """Politica DROP e nessuna regola che ammetta 8006 o 22: Proxmox apre da
+    solo alla propria rete locale, quindi si chiude fuori chi arriva da
+    un'altra. Da valutare, non bloccante (PXM-21)."""
     inv = _cluster({"enable": 1}, [{"action": "ACCEPT", "dport": "443"}])
     inv["nodi"] = {"A": {"nodo": {"fw_options": {"enable": 1, "policy_in": "DROP"}}, "vms": {}, "lxc": {}}}
     e = an.Esito()
     an.controlla_firewall(inv, e)
-    assert [r for r in e.rilievi if r.livello == an.BLOCCANTE and "chiude fuori" in r.messaggio]
+    assert [r.livello for r in e.rilievi if "chiude fuori" in r.messaggio] == [an.ATTENZIONE]
 
 
 def test_raccolta_vecchia_senza_firewall_non_genera_niente():
@@ -1139,3 +1140,192 @@ def test_i_collector_interi_girano_e_raccolgono_i_campi_nuovi(tmp_path):
     n = next(iter(inv["nodi"].values()))["nodo"]
     assert set(n["backup_presenti"]) == {"local"} and n["giri_backup"][0]["status"] == "job errors"
     assert "dkms" in n["moduli"] and "segreto" not in r.stdout
+
+
+# ── secondo giro di revisione (29/12/2026): PXM-20…23 ───────────────────────
+
+def _migrazione(options, **cl):
+    return _rilievi(an.controlla_migrazione,
+                    {"ingresso": "A", "cluster": {"options": options, **cl},
+                     "nodi": {"A": _nodo(corosync_conf="node { ring0_addr: 10.9.0.1 }"), "B": _nodo()}})
+
+
+def test_pxm20_la_migrazione_arriva_anche_come_oggetto():
+    for forma in ({"type": "secure", "network": "10.9.0.0/24"}, "type=secure,network=10.9.0.0/24", "secure,network=10.9.0.0/24"):
+        r = _migrazione({"migration": forma})
+        assert [x.livello for x in r if "stessa di corosync" in x.messaggio] == [an.BLOCCANTE], forma
+    for forma in ({"type": "insecure"}, "type=insecure", "insecure"):
+        assert _cerca(_migrazione({"migration": forma}), "in chiaro"), forma
+    assert _migrazione({"migration": {"type": "secure", "network": "10.77.0.0/24"}}) == []
+
+
+def test_pxm20_opzioni_non_lette_non_sono_rete_assente():
+    assert _migrazione(None) == []
+    assert _cerca(_migrazione({}), "Nessuna rete di migrazione")
+
+
+def _firewall(dc, *host, regole=(), **cl):
+    return _rilievi(an.controlla_firewall, {
+        "cluster": {"fw_options": dc, "fw_rules": list(regole), **cl},
+        "nodi": {f"n{i}": {"nodo": h, "vms": {}, "lxc": {}} for i, h in enumerate(host)}})
+
+
+SSH = {"type": "in", "action": "ACCEPT", "macro": "SSH", "enable": 1}
+
+
+def test_pxm21_sull_host_enable_assente_vale_acceso():
+    host = {"fw_options": {"digest": "x"}}
+    assert _firewall({"enable": 1}, host, host, regole=[SSH]) == []
+    # un nodo lo scrive e l'altro no: stesso stato, nessuna differenza
+    assert _firewall({"enable": 1}, host, {"fw_options": {"enable": 1}}, regole=[SSH]) == []
+    assert _cerca(_firewall({"enable": 1}, host, {"fw_options": {"enable": 0}}, regole=[SSH]), "SPENTO sull'host di n1")
+
+
+def test_pxm21_configurazione_predefinita_e_firewall_spento():
+    r = _firewall({}, {"fw_options": {}}, {"fw_options": {}})
+    assert [x.livello for x in r] == [an.ATTENZIONE] and "spento" in r[0].messaggio
+
+
+def test_pxm21_la_politica_sta_sul_cluster():
+    r = _firewall({"enable": 1, "policy_in": "ACCEPT"}, {"fw_options": {}}, {"fw_options": {}})
+    assert len(_cerca(r, "ACCEPT")) == 1 and not _cerca(r, "chiude fuori")
+
+
+def test_pxm21_come_si_lascia_aperta_la_gestione():
+    def fuori(regole=(), host=(), **cl):
+        return bool(_cerca(_firewall({"enable": 1}, {"fw_options": {}, "fw_rules": list(host)}, regole=regole, **cl), "chiude fuori"))
+    assert fuori()
+    assert not fuori([SSH]) and not fuori(host=[SSH])
+    assert fuori([{**SSH, "enable": 0}])                                     # spenta
+    assert fuori([{**SSH, "type": "out"}])                                   # in uscita
+    assert not fuori([{"type": "in", "action": "ACCEPT", "enable": 1}])       # tutto ammesso
+    assert not fuori([{"type": "in", "action": "ACCEPT", "dport": "8000:8010", "proto": "tcp"}])
+    assert not fuori([{"type": "group", "action": "gestione", "enable": 1}])  # non si sa cosa contiene: si tace
+    assert not fuori(fw_ipset=[{"name": "management"}])
+
+
+def test_pxm22_una_macchina_non_letta_non_riceve_consigli():
+    inv = {"cluster": {"not_backed_up": [{"vmid": 7}]},
+           "nodi": {"A": {"nodo": {}, "vms": {"7": {"config": None, "status": None, "lista": {"name": "db", "status": "running"}}},
+                          "lxc": {"8": {"config": None, "lista": {"name": "ct"}}}}}}
+    vm = an.costruisci_vms(inv)[0]
+    e = an.Esito()
+    an.controlla_generali(vm, inv, e)
+    an.controlla_profilo(vm, next(iter(an.PROFILI)), inv, e)
+    an.controlla_lxc("8", inv["nodi"]["A"]["lxc"]["8"], inv, e)
+    assert vm.nome == "db" and e.agibili() == []
+    testi = [r.messaggio for r in e.rilievi]
+    assert len(testi) == 3 and sum("non letta" in x for x in testi) == 2 and "Non inclusa" in " ".join(testi)
+
+
+def test_pxm22_stato_non_letto_non_e_spenta():
+    vm = an.VM(vmid="7", nome="x", nodo="A", config={"onboot": "1", "cores": "1", "agent": "1"})
+    e = an.Esito()
+    an.controlla_generali(vm, {"nodi": {}}, e)
+    assert not _cerca(e.rilievi, "Spenta")
+
+
+def test_pxm22_un_nodo_non_letto_non_e_un_nodo_diverso():
+    pieno = {"network": [{"iface": "vmbr0", "type": "bridge", "active": 1}],
+             "storage": [{"storage": "ceph", "shared": 1, "content": "images"}],
+             "subscription": {"level": "c"}, "apt_update": [{}] * 40,
+             "status": {"cpuinfo": {"cpus": 8}, "memory": {"total": 1e9}}}
+    muto = {k: None for k in pieno}
+    inv = {"cluster": {}, "nodi": {"A": {"nodo": pieno}, "B": {"nodo": muto}}}
+    assert _rilievi(an.controlla_coerenza_rete, inv) == []
+    assert _rilievi(an.controlla_coerenza_host, inv) == []
+    vuoto = {**muto, "network": [], "storage": [], "subscription": {}}
+    inv["nodi"]["B"]["nodo"] = vuoto                       # letto, e davvero vuoto: si dice
+    assert _cerca(_rilievi(an.controlla_coerenza_rete, inv), "bridge vmbr0")
+    assert _cerca(_rilievi(an.controlla_coerenza_host, inv), "ceph")
+
+
+def _ha(nodi, regole):
+    return _rilievi(an.controlla_replica_ha, {
+        "ingresso": "n0", "nodi": {"n0": {"nodo": {}}},
+        "cluster": {"ha_resources": [{"sid": "vm:1"}], "ha_rules": regole,
+                    "status": [{"type": "node", "name": f"n{i}"} for i in range(nodi)]}})
+
+
+def test_pxm22_i_nodi_si_contano_dal_cluster_e_le_regole_solo_se_lette():
+    assert _ha(3, None) == []                              # raccolto un nodo solo, regole HA assenti prima di PVE 9
+    assert _cerca(_ha(3, []), "Nessuna regola HA")
+    assert _cerca(_ha(2, None), "meno di tre nodi")
+
+
+def test_pxm22_il_rapporto_dice_che_cosa_non_si_e_letto(tmp_path):
+    inv = {"cluster": {}, "errori": ["pvesh /cluster/options non letto"], "nodi": {"A": {"nodo": {}, "errori": ["smartctl"]}}}
+    f = tmp_path / "r.md"
+    an.scrivi_rilievi_md(f, an.Esito(), inv, {}, [], {})
+    t = f.read_text(encoding="utf-8")
+    assert "## Dati non raccolti" in t and "- pvesh /cluster/options non letto" in t and "- A: smartctl" in t
+    assert "2 letture non riuscite" in t.split("## Legenda")[0]
+
+
+def _vsphere(quante, totale, **extra):
+    vm = {str(i): {"intera": {"name": f"SRV{i}", "disks": {"2000": {"backing": {"vmdk_file": "[D] a.vmdk"}, "capacity": 1024**4}}},
+                   "lista": {"name": f"SRV{i}"}} for i in range(quante)}
+    return {"host": [{"host": "h"}], "datastore": [{"name": "D", "type": "VMFS"}], "vm": vm, "vm_totali": totale, **extra}
+
+
+def test_pxm23_un_campione_non_dice_nessuna():
+    mig = _carica_migrazione()
+    c = mig.precompila(_vsphere(1, 427))["campi"]
+    assert c["vm_numero_tb.vm"] == "427"
+    assert not {"vm_numero_tb.tb", "sp_snapshot", "sp_rdm"} & set(c)
+    c = mig.precompila(_vsphere(2, 2))["campi"]
+    assert c["vm_numero_tb.tb"] == "2.0" and c["sp_rdm"] == c["sp_snapshot"] == "Nessuna"
+    # un RDM visto si dice anche dal campione, ma l'origine lo dichiara
+    d = _vsphere(1, 427)
+    d["vm"]["0"]["intera"]["disks"]["2000"]["backing"] = {"type": "PHYSICAL_RDM"}
+    p = mig.precompila(d)
+    assert p["campi"]["sp_rdm"] == "SRV0" and "1 macchine su 427" in p["origine"]["sp_rdm"]
+
+
+def test_pxm23_quello_che_non_si_e_letto_resta_una_domanda():
+    mig = _carica_migrazione()
+    for vuoto in ([], None, {"_errore": "HTTP 500"}):
+        c = mig.precompila({**_vsphere(1, 1), "host": vuoto, "datastore": vuoto})["campi"]
+        assert not {"esxi_host_numero.numero", "caratteri_speciali_vm", "feat_vsan"} & set(c), vuoto
+    c = mig.precompila({**_vsphere(1, 1), "vm_elenco_parziale": True})["campi"]
+    assert not {"vm_numero_tb.vm", "sp_rdm"} & set(c)
+
+
+def test_pxm23_una_macchina_in_errore_non_pesa_zero():
+    mig = _carica_migrazione()
+    for intera in ({"_errore": "HTTP 503"}, None):
+        d = _vsphere(1, 2)
+        d["vm"]["9"] = {"intera": intera, "lista": {"name": "ROTTA", "power_state": "POWERED_ON"}}
+        m = next(x for x in mig.macchine(d) if x["nome"] == "ROTTA")
+        assert "caso ordinario" not in mig.metodo(m)[1] and mig.classe(m)[1] == "da rilevare"
+        e = mig.an.Esito()
+        mig.controlla(m, e)
+        assert len(e.rilievi) == 1 and "non letto" in e.rilievi[0].messaggio
+        assert "sp_rdm" not in mig.precompila(d)["campi"]
+
+
+def test_pxm23_il_raccoglitore_dichiara_gli_errori(monkeypatch):
+    import importlib.util as iu
+    p = Path(__file__).resolve().parents[1] / "strumenti" / "raccogli-vcenter.py"
+    monkeypatch.setitem(sys.modules, "requests", __import__("types").SimpleNamespace(RequestException=Exception))
+    monkeypatch.setitem(sys.modules, "urllib3", __import__("types").SimpleNamespace(disable_warnings=lambda: None))
+    s = iu.spec_from_file_location("raccogli_vcenter", p)
+    m = iu.module_from_spec(s)
+    s.loader.exec_module(m)
+
+    class Finto:
+        base, chiamate = "https://x", 0
+
+        def get(self, percorso, **k):
+            if percorso.endswith("/host"):
+                return [{"host": "h1", "name": "uno"}, {"host": "h2", "name": "due"}]
+            if percorso.endswith("/vcenter/vm"):
+                return [{"vm": "1", "name": "SRV"}, {"vm": "2", "name": "vCLS-1"}] if k["hosts"] == "h1" else {"_errore": "HTTP 500"}
+            if percorso.endswith("/vm/1"):
+                return {"_errore": "HTTP 503"}
+            return {"_errore": "HTTP 403"} if percorso.endswith("/datastore") else []
+
+    d = m.raccogli(Finto(), 0, 1)
+    testo = " | ".join(d["errori"])
+    assert "datastore" in testo and "due" in testo and "SRV" in testo
+    assert d["datastore"] == [] and d["vm_elenco_parziale"] is True and d["vm_servizio"] == 1
