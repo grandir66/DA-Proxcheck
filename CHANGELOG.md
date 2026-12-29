@@ -14,6 +14,9 @@ Cosa è cambiato e **perché**, per chi non usa git. Più recenti in alto.
 - **Il rapporto dichiara le letture fallite**: stavano solo nell'inventario.
 - **Raccolta vCenter**: gli errori si scrivono. Il questionario prende il totale vero delle macchine, e «Nessuna» si scrive solo se si
   sono viste tutte. Una macchina non letta non è più «0 GB, caso ordinario».
+- **Prova su un nodo vero**: i backup falliti si contano su tutti i giri dei 14 giorni (prima solo sugli ultimi 200) e, se l'elenco è
+  troncato, il rapporto dice quanti giorni copre. Con la raccolta da un nodo solo non si scrive più «ssh fallito» per nodi mai
+  provati, e la rete di migrazione si giudica lo stesso.
 - **Questionario**: `id` e `numero` delle righe sono protetti prima di finire in pagina.
 
 ## [Non rilasciato] — 2026-12-29 — Anomalie di repository, destinazioni di backup e moduli (raccolta 2.2)

@@ -1329,3 +1329,38 @@ def test_pxm23_il_raccoglitore_dichiara_gli_errori(monkeypatch):
     testo = " | ".join(d["errori"])
     assert "datastore" in testo and "due" in testo and "SRV" in testo
     assert d["datastore"] == [] and d["vm_elenco_parziale"] is True and d["vm_servizio"] == 1
+
+
+# ── prova su un nodo vero (29/12/2026) ──────────────────────────────────────
+
+def test_i_backup_falliti_si_contano_tutti_o_si_dice_fin_dove():
+    """La raccolta leggeva 200 giri: su un nodo con 572 in 14 giorni ne riportava 2 falliti invece di 7."""
+    assert 'giri("vzdump", 14, LIMITE_GIRI)' in an.COLLECTOR_NODO and "LIMITE_GIRI = 5000" in an.COLLECTOR_NODO
+    def con(quanti, **nodo):
+        inv = _inv_backup(giri=[{"endtime": ORA - 8 * G + n, "status": "job errors" if n == 0 else "OK"} for n in range(quanti)])
+        inv["nodi"]["A"]["nodo"].update(nodo)
+        return _cerca(_rilievi(an.controlla_destinazioni_backup, inv), "Backup falliti")[0].messaggio
+    assert "negli ultimi 14 giorni: 1 su 201" in con(201, giri_backup_limite=5000)
+    assert "negli ultimi 8 giorni" in con(200) and "elenco troncato" in con(200)      # raccolta vecchia, piena
+    assert "14 giorni: 1 su 199" in con(199)
+
+
+def _cluster_a_due(**k):
+    return {"ingresso": "A", "nodi": {"A": _nodo(corosync_conf="node { ring0_addr: 10.9.0.1 }")},
+            "cluster": {"options": {}, "status": [{"type": "cluster", "name": "c", "quorate": 1},
+                                                 {"type": "node", "name": "A", "online": 1}, {"type": "node", "name": "B", "online": 1}]}, **k}
+
+
+def test_un_nodo_solo_per_scelta_non_e_ssh_fallito():
+    r = _rilievi(an.controlla_cluster, _cluster_a_due(tutto_cluster=False))
+    assert not _cerca(r, "fallito")
+    assert _cerca(r, "un nodo solo")[0].livello == an.INFO and "B" in _cerca(r, "un nodo solo")[0].messaggio
+    assert _cerca(_rilievi(an.controlla_cluster, _cluster_a_due(tutto_cluster=True)), "ssh interno al cluster fallito")
+    assert '"tutto_cluster": TUTTO_CLUSTER' in an.COLLECTOR_CLUSTER
+
+
+def test_la_rete_di_migrazione_si_giudica_anche_da_un_nodo_solo():
+    assert _cerca(_rilievi(an.controlla_migrazione, _cluster_a_due()), "Nessuna rete di migrazione")
+    solo = _cluster_a_due()
+    solo["cluster"]["status"] = [{"type": "node", "name": "A", "online": 1}]
+    assert _rilievi(an.controlla_migrazione, solo) == []

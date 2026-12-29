@@ -279,7 +279,10 @@ def giri(tipo, giorni, quanti):
     t = api("/nodes/%s/tasks" % N, "--typefilter %s --since %d --limit %d" % (tipo, int(time.time()) - giorni * 86400, quanti))
     return None if t is None else [{k: x.get(k) for k in ("id", "starttime", "endtime", "status")} for x in t]
 nodo["giri_apt"] = giri("aptupdate", 30, 10)
-nodo["giri_backup"] = giri("vzdump", 14, 200)
+# Un nodo vero ne ha 572 in 14 giorni: con 200 si perdevano 5 falliti su 7.
+LIMITE_GIRI = 5000
+nodo["giri_backup"] = giri("vzdump", 14, LIMITE_GIRI)
+nodo["giri_backup_limite"] = LIMITE_GIRI
 nodo["services"] = api("/nodes/%s/services" % N)
 nodo["certificati"] = api("/nodes/%s/certificates/info" % N)
 for ce in (nodo["certificati"] or []):
@@ -432,7 +435,7 @@ COLLECTOR_CLUSTER = r'''
 import json, subprocess, sys, base64, re, time
 TUTTO_CLUSTER = __TUTTO_CLUSTER__
 SRC = base64.b64decode("__SRC_B64__").decode()
-out = {"versione": "__VER__", "ingresso": None, "cluster": {}, "nodi": {}, "errori": []}
+out = {"versione": "__VER__", "ingresso": None, "cluster": {}, "nodi": {}, "errori": [], "tutto_cluster": TUTTO_CLUSTER}
 
 def prog(msg):
     sys.stderr.write("  [cluster] " + msg + "\n"); sys.stderr.flush()
@@ -1041,7 +1044,10 @@ def controlla_cluster(inv: dict, esito: Esito):
         esito.add(BLOCCANTE, A, f"Nodi offline: {', '.join(offline)}.", F)
     raccolti = set((inv.get("nodi") or {}).keys())
     mancanti = [n["name"] for n in nodi if n.get("online") and n["name"] not in raccolti]
-    if mancanti:
+    if mancanti and inv.get("tutto_cluster") is False:
+        esito.add(INFO, A, f"Raccolta da un nodo solo, come richiesto: {', '.join(mancanti)} non è stato letto. "
+                           "I confronti fra i nodi non sono stati fatti.")
+    elif mancanti:
         esito.add(ATTENZIONE, A, f"Nodi online ma non raccolti (ssh interno al cluster fallito): {', '.join(mancanti)}. "
                   "Verificare la fiducia SSH fra i nodi (pvecm updatecerts).", "manuale §3.7")
 
@@ -1970,8 +1976,9 @@ def controlla_migrazione(inv: dict, esito: Esito):
     c'è niente di rotto da guardare finché non si migra una macchina grossa e il
     cluster perde il quorum.
     """
-    nodi = inv.get("nodi") or {}
-    if len(nodi) < 2:
+    # Le opzioni sono del cluster: per giudicarle basta aver letto un nodo.
+    nel_cluster = [x for x in ((inv.get("cluster") or {}).get("status") or []) if x.get("type") == "node"]
+    if max(len(inv.get("nodi") or {}), len(nel_cluster)) < 2:
         return
     A = "Cluster — migrazione"
     opzioni = (inv.get("cluster") or {}).get("options")
@@ -2670,16 +2677,21 @@ def controlla_destinazioni_backup(inv: dict, esito: Esito):
 
     # 3 — com'è andata: gli ultimi giri di ogni nodo.
     for nome, blocco in nodi.items():
-        giri = sorted((g for g in ((blocco.get("nodo") or {}).get("giri_backup") or []) if g.get("endtime")),
-                      key=lambda g: g["endtime"])
+        dati = blocco.get("nodo") or {}
+        letti_giri = dati.get("giri_backup") or []
+        giri = sorted((g for g in letti_giri if g.get("endtime")), key=lambda g: g["endtime"])
         # «WARNINGS: 2» è finito con avvisi, non fallito.
         ko = [g for g in giri if not re.match(r"OK$|WARNINGS", str(g.get("status") or ""))]
         if not ko:
             continue
         ultimo = ko[-1] is giri[-1]
+        # Elenco pieno (200 nelle raccolte vecchie): i 14 giorni non ci sono tutti, e si dice.
+        periodo = "negli ultimi 14 giorni"
+        if len(letti_giri) >= (dati.get("giri_backup_limite") or 200):
+            periodo = (f"negli ultimi {(adesso - giri[0]['endtime']) / GIORNO:.0f} giorni " if adesso else "") + "(elenco troncato)"
         esito.add(BLOCCANTE if ultimo else ATTENZIONE, f"Backup — esiti su {nome}",
                   ("L'ultimo backup è fallito. " if ultimo else "") +
-                  f"Backup falliti negli ultimi 14 giorni: {len(ko)} su {len(giri)}. "
+                  f"Backup falliti {periodo}: {len(ko)} su {len(giri)}. "
                   f"Errore più recente: {str(ko[-1].get('status'))[:120]}.", "manuale §17.11")
 
     # 4 — quello che c'è davvero nei depositi.
