@@ -2,6 +2,22 @@
 
 Cosa è cambiato e **perché**, per chi non usa git. Più recenti in alto.
 
+## [Non rilasciato] — 2026-12-29 — Anomalie di repository, destinazioni di backup e moduli (raccolta 2.2)
+
+Richiesta di Riccardo. Tre punti dove la configurazione sembra a posto e il guasto si scopre il giorno in cui serve.
+
+- **Repository**: file che apt non legge, versione di Debian sbagliata, sicurezza Debian mancante, Ceph enterprise senza
+  sottoscrizione, terze parti, doppioni; elenco dei pacchetti fermo o fallito (con quello «0 aggiornamenti» non vuol dire niente).
+- **Destinazioni di backup** (categoria nuova «Backup»): job verso storage inesistente, spento, che non accetta backup o assente su
+  un nodo; conservazione mancante; spazio oltre il 75%; esito degli ultimi 14 giorni; verifiche fallite o mai fatte; guest con un
+  job ma senza un backup recente.
+- **Moduli**: DKMS non compilati per il kernel del prossimo avvio, kernel bloccato, microcode assente, ZFS diverso dai suoi comandi,
+  moduli esterni, firmware delle schede diverso fra i nodi.
+- **Host singolo**: i job di backup non venivano guardati affatto. Se sono tutti spenti ora è BLOCCANTE.
+- **Riavvio pendente**: i kernel si confrontavano come testo, e 6.8.12-10 risultava più vecchio di 6.8.12-9.
+- Le raccolte vecchie restano leggibili: un rilievo dice che cosa non è stato controllato.
+- **Da provare su un nodo vero prima di pubblicare**: il collector legge comandi nuovi, i formati vengono dai sorgenti di Proxmox.
+
 ## [Non rilasciato] — 2026-12-29 — Quello che non si è letto non è quello che manca
 
 - **Una lettura `pvesh` fallita si vede** in «Dati non raccolti», col codice di uscita e il messaggio. Prima spariva, e l'audit

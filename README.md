@@ -37,7 +37,7 @@ Le classificazioni delle VM si salvano da sole in `~/.config/audit-nodo/profili-
 | Area | Esempi |
 | --- | --- |
 | Cluster / corosync | quorum e voti, due nodi senza QDevice, anelli sulle stesse NIC fisiche, latenza misurata fra i nodi, HA, job di backup e guest scoperti, replica, Ceph |
-| Nodo | sottoscrizione e repository, aggiornamenti e riavvio pendente, servizi, certificati, RAM e swap, overcommit, storage, ZFS (`zpool status -x`), LVM-thin, orologio, bond degradati o con un solo slave |
+| Nodo | sottoscrizione e repository (versione, sicurezza, terze parti, elenco fermo), moduli del kernel (DKMS, microcode, ZFS), aggiornamenti e riavvio pendente, servizi, certificati, RAM e swap, overcommit, storage, ZFS (`zpool status -x`), LVM-thin, orologio, bond degradati o con un solo slave |
 | Hardware | SMART ATA e NVMe, usura, temperatura, ECC, RAID mdadm |
 | Performance | rrddata dell'ultima ora (CPU, iowait, PSI, swap, ARC), `pveperf` opzionale |
 | VM | CPU type, socket/NUMA, ballooning, bus e cache dei dischi, iothread, discard, VirtIO, multiqueue, agent, snapshot vecchi, modifiche pendenti, filesystem e orologio del guest, latenze di flush, copertura backup, profilo di carico |

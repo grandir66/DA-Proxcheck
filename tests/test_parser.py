@@ -929,3 +929,213 @@ def test_i_matcher_non_letti_non_sono_assenti():
         an.controlla_notifiche({"cluster": {"notif_endpoints": [], "notif_matchers": matcher}}, e)
         return " ".join(r.messaggio for r in e.rilievi)
     assert "Nessun matcher" not in testi(None) and "Nessun matcher" in testi([])
+
+
+# ── anomalie: repository, destinazioni di backup, moduli (raccolta 2.2) ─────
+
+ORA = 1798500000
+G = 86400
+
+
+def _rilievi(funzione, inv):
+    e = an.Esito()
+    funzione(inv, e)
+    return e.rilievi
+
+
+def _cerca(rilievi, testo):
+    return [r for r in rilievi if testo in r.messaggio]
+
+
+def _repo(uri, suite, comp="main", acceso=1):
+    return {"Types": ["deb"], "URIs": [uri], "Suites": [suite], "Components": [comp], "Enabled": acceso}
+
+
+BUONI = [_repo("http://deb.debian.org/debian", "trixie"), _repo("http://security.debian.org/debian-security", "trixie-security"),
+         _repo("https://enterprise.proxmox.com/debian/pve", "trixie", "pve-enterprise")]
+
+
+def _inv_repo(repos, **extra):
+    nodo = {"status": {"pveversion": "pve-manager/9.1.4/abc"}, "subscription": {"status": "active"},
+            "apt_repos": {"files": [{"path": "/etc/apt/x.sources", "repositories": repos}], "errors": [], "infos": []},
+            "giri_apt": [{"endtime": ORA - G, "status": "OK"}], **extra}
+    return {"raccolto_il": ORA, "cluster": {}, "nodi": {"A": {"nodo": nodo}}}
+
+
+def test_repository_a_posto_nessun_rilievo():
+    assert _rilievi(an.controlla_repository, _inv_repo(BUONI)) == []
+
+
+def test_repository_anomali():
+    r = _rilievi(an.controlla_repository, _inv_repo([
+        BUONI[0], BUONI[0], _repo("http://deb.debian.org/debian", "bookworm-updates"),
+        _repo("https://download.docker.com/linux/debian", "bookworm", "stable"),
+        _repo("https://enterprise.proxmox.com/debian/ceph-squid", "trixie", "enterprise")], subscription={"status": "notfound"}))
+    altra = _cerca(r, "un'altra versione")
+    assert altra[0].livello == an.BLOCCANTE and "bookworm-updates" in altra[0].messaggio and "docker" not in altra[0].messaggio
+    for testo in ("sicurezza di Debian", "Ceph attivo senza", "terze parti attivi: download.docker.com", "due volte"):
+        assert len(_cerca(r, testo)) == 1, testo
+
+
+def test_un_repository_spento_non_conta_comunque_sia_scritto():
+    for spento in (0, False, "0"):
+        assert _rilievi(an.controlla_repository, _inv_repo(BUONI + [_repo("http://deb.debian.org/debian", "bookworm", acceso=spento)])) == []
+
+
+def test_elenco_dei_pacchetti_fallito_fermo_o_mai_letto():
+    def testi(giri):
+        return [x.messaggio for x in _rilievi(an.controlla_repository, _inv_repo(BUONI, giri_apt=giri))]
+    assert "è fallito" in testi([{"endtime": ORA - 9, "status": "command failed"}, {"endtime": ORA - G, "status": "OK"}])[0]
+    assert "fermo da 12 giorni" in testi([{"endtime": ORA - 12 * G, "status": "OK"}])[0]
+    assert "30 giorni" in testi([])[0]
+    assert testi(None) == []            # non letto non è fermo
+
+
+def _inv_backup(job=None, deposito=None, presenti=None, giri=(), guest=None, **cl):
+    j = {"id": "b1", "enabled": 1, "storage": "pbs", "all": 1, "schedule": "21:00", **(job or {})}
+    d = {"storage": "pbs", "type": "pbs", "content": "backup", "shared": 1, "encryption-key": "aa", "prune-backups": "keep-daily=7", **(deposito or {})}
+    if presenti is None:
+        presenti = {"pbs": {"guest": {"100": {"ultimo": ORA - G, "quanti": 7}}, "falliti": [], "vecchi": 0, "vecchi_non_verificati": 0}}
+    return {"raccolto_il": ORA, "nodi": {"A": {"nodo": {"giri_backup": list(giri)}}},
+            "cluster": {"backup": [j], "storage_def": [d], "backup_presenti": presenti,
+                        "resources": guest or [{"type": "qemu", "vmid": 100, "name": "dc", "node": "A"}], **cl}}
+
+
+def _backup(**k):
+    return _rilievi(an.controlla_destinazioni_backup, _inv_backup(**k))
+
+
+def test_backup_a_posto_nessun_rilievo():
+    assert _backup() == []
+
+
+def test_destinazione_che_non_puo_ricevere():
+    for k, testo in (({"job": {"storage": "vecchio"}}, "non esiste più"), ({"deposito": {"disable": 1}}, "è disabilitato"),
+                     ({"deposito": {"content": "iso,images"}}, "non accetta backup"), ({"deposito": {"nodes": "B"}}, "non è disponibile su A")):
+        assert len(_cerca(_backup(**k), testo)) == 1, testo
+    assert _cerca(_backup(job={"enabled": 0, "storage": "vecchio"}), "non esiste") == []
+
+
+def test_conservazione_mancante():
+    assert _cerca(_backup(deposito={"prune-backups": None}), "conservazione")[0].livello == an.INFO
+    assert _cerca(_backup(deposito={"prune-backups": None, "type": "nfs"}), "conservazione")[0].livello == an.ATTENZIONE
+
+
+def test_esito_dei_giri_di_backup():
+    ok, ko, avvisi = ({"endtime": ORA - n * G, "status": s} for n, s in ((1, "OK"), (2, "job errors"), (3, "WARNINGS: 2")))
+    assert _backup(giri=[ok, avvisi]) == []
+    r = _cerca(_backup(giri=[ok, ko, avvisi]), "Backup falliti")
+    assert r[0].livello == an.ATTENZIONE and "1 su 3" in r[0].messaggio
+    assert _cerca(_backup(giri=[ko, avvisi]), "L'ultimo backup è fallito")[0].livello == an.BLOCCANTE
+
+
+def test_verifiche_fallite_e_mai_fatte():
+    p = {"pbs": {"guest": {"100": {"ultimo": ORA - G}}, "falliti": ["pbs:backup/vm/100/x"], "vecchi": 5, "vecchi_non_verificati": 5}}
+    r = _backup(presenti=p)
+    assert _cerca(r, "Verifica FALLITA")[0].livello == an.BLOCCANTE and _cerca(r, "mai verificati: 5 su 5")
+
+
+def test_guest_senza_un_backup_recente():
+    def con(ultimo, **job):
+        return _backup(job=job, presenti={"pbs": {"guest": {"100": {"ultimo": ultimo}} if ultimo else {}}})
+    assert _cerca(con(0), "nessun backup presente")[0].livello == an.BLOCCANTE
+    assert _cerca(con(ORA - 5 * G), "100 dc (5 giorni)")
+    assert con(ORA - 5 * G, schedule="sat 03:00") == []      # settimanale: cinque giorni vanno bene
+    assert con(0, exclude="100") == [] and con(0, all=0, vmid="101") == []
+    assert _backup(presenti={}) == []                        # deposito non letto: si tace
+
+
+def test_calendari_dei_job():
+    casi = {"21:00": 2, "*/6:00": 2, "mon..sun 22:30": 2, "daily": 2, "sat 03:00": 8, "mon..fri 21:00": 8, "monthly": 33, "*-*-01 02:00": 33}
+    assert {k: an._giorni_ammessi(k) for k in casi} == casi
+
+
+def test_host_singolo_con_i_job_spenti_o_assenti():
+    def rilievi(jobs):
+        return _rilievi(an.controlla_cluster, {"cluster": {"status": [{"type": "node", "name": "A"}], "backup": jobs}, "nodi": {}})
+    assert _cerca(rilievi([{"id": "b1", "enabled": 0}]), "Tutti i job di backup sono disabilitati")[0].livello == an.BLOCCANTE
+    assert _cerca(rilievi([]), "Nessun job di backup") and _cerca(rilievi(None), "non letti")
+    assert not _cerca(rilievi([{"id": "b1", "enabled": 1}]), "disabilitat")
+
+
+def test_kernel_in_ordine_di_numero():
+    def riavvio(gira, *installati):
+        nodo = {"status": {"current-kernel": {"release": gira}}, "kernel_boot": "\n".join(f"/boot/vmlinuz-{x}" for x in installati)}
+        e = an.Esito()
+        an.controlla_nodo("A", {"nodo": nodo}, {"cluster": {}, "nodi": {}}, e)
+        return bool(_cerca(e.rilievi, "riavvio pendente"))
+    assert riavvio("6.8.12-9-pve", "6.8.12-9-pve", "6.8.12-10-pve")
+    assert not riavvio("6.8.12-10-pve", "6.8.12-9-pve", "6.8.12-10-pve") and not riavvio("6.14.8-2-pve", "6.8.12-9-pve", "6.14.8-2-pve")
+
+
+def _moduli(kernel="6.14.8-2-pve", bloccato="", **mo):
+    base = {"virtuale": "", "dkms": "", "pacchetti": "intel-microcode 3.2 ii \n", "cpu": "vendor_id : GenuineIntel\n",
+            "zfs": "zfs-2.3.4-pve1\nzfs-kmod-2.3.4-pve1\n", "avvisi_kernel": "", "fuori_albero": ["spl", "zfs"], "dichiarati_assenti": [], "schede": {}}
+    return {"cluster": {}, "nodi": {"A": {"nodo": {"kernel_boot": f"/boot/vmlinuz-6.8.12-9-pve\n/boot/vmlinuz-{kernel}",
+                                                  "kernel_bloccato": bloccato, "moduli": {**base, **mo}}}}}
+
+
+def test_moduli_a_posto_nessun_rilievo():
+    assert _rilievi(an.controlla_moduli, _moduli()) == []
+
+
+def test_dkms_non_compilato_per_il_prossimo_kernel():
+    vecchio = "r8168/8.053.00, 6.8.12-9-pve, x86_64: installed\n"
+    r = _rilievi(an.controlla_moduli, _moduli(dkms=vecchio))
+    assert len(r) == 1 and r[0].livello == an.BLOCCANTE and "6.14.8-2-pve" in r[0].messaggio
+    assert _rilievi(an.controlla_moduli, _moduli(dkms=vecchio + "r8168/8.053.00, 6.14.8-2-pve, x86_64: installed\n")) == []
+    assert _rilievi(an.controlla_moduli, _moduli(dkms="r8168, 8.053.00, 6.14.8-2-pve, x86_64: installed\n")) == []
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(dkms="nvidia/550.1: added\n")), "nvidia/550.1 non compilato")
+    # col kernel bloccato sul vecchio il modulo c'è: resta solo l'avviso del blocco
+    r = _rilievi(an.controlla_moduli, _moduli(dkms=vecchio, bloccato="6.8.12-9-pve"))
+    assert len(r) == 1 and "bloccato sul kernel" in r[0].messaggio
+
+
+def test_microcode_zfs_e_moduli_esterni():
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(pacchetti="intel-microcode  un \n")), "intel-microcode non installato")
+    assert _rilievi(an.controlla_moduli, _moduli(pacchetti="", virtuale="kvm")) == []
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(zfs="zfs-2.3.5-pve1\nzfs-kmod-2.3.4-pve1\n")), "diverso dai comandi")
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(fuori_albero=["zfs", "r8168"])), "in uso: r8168.")
+    assert _cerca(_rilievi(an.controlla_moduli, _moduli(avvisi_kernel="[ 3.1] x: disagrees about version of symbol y")), "x: disagrees")
+
+
+def test_una_raccolta_vecchia_dice_che_cosa_non_e_stato_controllato():
+    inv = {"cluster": {}, "nodi": {"A": {"nodo": {}}}}
+    r = _rilievi(an.controlla_moduli, inv)
+    assert len(r) == 1 and r[0].livello == an.INFO and "versione precedente" in r[0].messaggio
+    assert _rilievi(an.controlla_repository, inv) == [] and _rilievi(an.controlla_destinazioni_backup, inv) == []
+
+
+def test_i_collector_interi_girano_e_raccolgono_i_campi_nuovi(tmp_path):
+    """I due collector eseguiti davvero, con un `pvesh` finto: un errore di
+    battitura in uno script-stringa non lo vede nessun altro controllo."""
+    import base64
+    import json
+    import os
+    import subprocess
+    import sys
+    backup = [{"volid": "pbs:a", "vmid": 100, "ctime": 1000, "verification": {"state": "failed"}, "notes": "segreto"},
+              {"volid": "pbs:b", "vmid": 100, "ctime": 2000}]
+    finto = tmp_path / "pvesh"
+    finto.write_text("#!/bin/sh\ncase \"$2\" in\n"
+                     "*/content) echo '%s';;\n" % json.dumps(backup) +
+                     "*/storage) echo '%s';;\n" % json.dumps([
+                         {"storage": "pbs", "content": "backup", "active": 1, "shared": 1},
+                         {"storage": "local", "content": "backup,iso", "active": 1, "shared": 0},
+                         {"storage": "giu", "content": "backup", "active": 0, "shared": 1}]) +
+                     "*/tasks) echo '[{\"id\":\"\",\"starttime\":1,\"endtime\":2,\"status\":\"job errors\",\"user\":\"root@pam\"}]';;\n"
+                     "*) echo '[]';;\nesac\n")
+    finto.chmod(0o755)
+    nodo = an.COLLECTOR_NODO.replace("__SOLO_ACCESE__", "False").replace("__PERFORMANCE__", "False").replace("__MAX_VM__", "0")
+    script = (an.COLLECTOR_CLUSTER.replace("__TUTTO_CLUSTER__", "False").replace("__VER__", "x")
+              .replace("__SRC_B64__", base64.b64encode(nodo.encode()).decode()))
+    # `status` del nodo vuoto ([]) non è un dizionario: il collector deve reggere
+    r = subprocess.run([sys.executable, "-"], input=script, capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    inv = json.loads(r.stdout)
+    assert set(inv["cluster"]["backup_presenti"]) == {"pbs"}
+    d = inv["cluster"]["backup_presenti"]["pbs"]
+    assert d["guest"] == {"100": {"ultimo": 2000, "quanti": 2}} and d["falliti"] == ["pbs:a"] and d["vecchi_non_verificati"] == 1
+    n = next(iter(inv["nodi"].values()))["nodo"]
+    assert set(n["backup_presenti"]) == {"local"} and n["giri_backup"][0]["status"] == "job errors"
+    assert "dkms" in n["moduli"] and "segreto" not in r.stdout
